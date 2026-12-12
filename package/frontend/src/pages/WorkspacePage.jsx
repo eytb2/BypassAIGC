@@ -101,7 +101,9 @@ const WordSessionItem = memo(({ session, onView, onDelete, isAdmin }) => {
 
       <div className="flex items-center justify-between mt-2 pt-1 text-[12px] text-gray-500">
         <div className="flex items-center gap-1.5">
-          {session.status === 'processing' ? (
+          {session.status === 'failed' ? (
+            <span className="text-amber-700">未完成，点击重试</span>
+          ) : session.status === 'processing' ? (
             <span className="text-[11px] px-2 py-0.5 rounded-full bg-blue-50 text-ios-blue font-semibold flex items-center gap-1">
               <span className="w-1.5 h-1.5 rounded-full bg-ios-blue animate-pulse" />
               处理中 {(session.progress || 0).toFixed(0)}%
@@ -216,7 +218,7 @@ const SessionItem = memo(({ session, activeSession, onView, onDelete, onRetry, i
 
       {/* 操作按钮 */}
       <div className="flex items-center justify-between mt-1">
-        {session.status === 'failed' && (
+        {['failed', 'stopped'].includes(session.status) && (
           <button
             onClick={handleRetry}
             className="px-2 py-1 text-xs bg-yellow-100 text-yellow-700 rounded hover:bg-yellow-200"
@@ -407,13 +409,13 @@ const WorkspacePage = () => {
       });
 
       // 如果会话完成,刷新列表
-      if (progress.status === 'completed' || progress.status === 'failed') {
+      if (['completed', 'failed', 'stopped'].includes(progress.status)) {
         setActiveSession(null);
         loadSessions();
 
         if (progress.status === 'completed') {
           toast.success('优化完成!');
-        } else {
+        } else if (progress.status === 'failed') {
           toast.error(`优化失败: ${progress.error_message}`);
         }
       }
@@ -544,11 +546,11 @@ const WorkspacePage = () => {
   }, [navigate]);
 
   const handleRetrySegment = useCallback(async (session) => {
-    if (session.status !== 'failed') {
+    if (!['failed', 'stopped'].includes(session.status)) {
       return;
     }
 
-    const confirmRetry = window.confirm('检测到会话执行失败。是否继续处理未完成的段落?');
+    const confirmRetry = window.confirm('是否继续处理未完成的段落？');
     if (!confirmRetry) {
       return;
     }

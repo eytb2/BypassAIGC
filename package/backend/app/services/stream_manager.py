@@ -46,7 +46,7 @@ class StreamManager:
                 print(f"[STREAM WARNING] No active connections for session {session_id}, message type: {data.get('type')}", flush=True)
             return
 
-        message = f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+        message = json.dumps(data, ensure_ascii=False)
         
         # 只记录非 content 类型的消息，避免刷屏
         if data.get('type') != 'content':

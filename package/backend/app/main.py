@@ -74,7 +74,16 @@ app = FastAPI(
 )
 
 # 添加 Gzip 压缩中间件以减少响应体积
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+class ResponseCompression(GZipMiddleware):
+    async def __call__(self, scope, receive, send):
+        # 旧版 Starlette 的 GZip 会缓冲 SSE，导致增量内容无法及时到达。
+        if scope.get("path", "").endswith("/stream"):
+            await self.app(scope, receive, send)
+        else:
+            await super().__call__(scope, receive, send)
+
+
+app.add_middleware(ResponseCompression, minimum_size=1000)
 
 # 添加缓存控制中间件
 app.add_middleware(CacheControlMiddleware)
@@ -104,6 +113,8 @@ async def startup_event():
     """启动时初始化"""
     # 初始化数据库
     init_db()
+    from app.services.word_opt_service import recover_interrupted_sessions
+    recover_interrupted_sessions()
 
     db = SessionLocal()
     try:

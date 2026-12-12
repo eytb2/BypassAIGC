@@ -3,7 +3,7 @@ import shutil
 import tempfile
 from typing import Optional, List, Dict, Any
 from urllib.parse import quote
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Query, Depends, BackgroundTasks
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Query, Depends, BackgroundTasks, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -15,7 +15,8 @@ from app.services.ai_service import AIService
 from app.services.word_opt_service import (
     parse_docx_to_session,
     get_session,
-    save_session,
+    merge_suggestions,
+    session_summary,
     list_sessions,
     delete_session,
     generate_3_suggestions,
@@ -44,42 +45,12 @@ class RestoreSentenceRequest(BaseModel):
     sentence_id: str
 
 
-async def prefetch_suggestions_background(session_id: str):
-    """在后台为会话中的标红句子自动预生成 3 条修改建议"""
-    session = get_session(session_id)
-    if not session:
-        return
-
-    mode = session.get("processing_mode", "paper_polish_enhance")
-
-    ai_service = AIService(
-        model=settings.POLISH_MODEL,
-        api_key=settings.POLISH_API_KEY,
-        base_url=settings.POLISH_BASE_URL
-    )
-
-    updated = False
-    for p in session["paragraphs"]:
-        context = p["original_text"]
-        for s in p["sentences"]:
-            if s.get("needs_mod") and not s.get("suggestions"):
-                try:
-                    res = await generate_3_suggestions(s["original_text"], context, ai_service, mode=mode)
-                    s["reason"] = res.get("reason", "高危AI模板句式")
-                    s["suggestions"] = res.get("suggestions", [])
-                    updated = True
-                except Exception as e:
-                    print(f"[WARN] prefetch failed for {s['id']}: {e}")
-
-    if updated:
-        save_session(session)
-
-
 def is_admin_user(user: User) -> bool:
     return bool(getattr(user, "is_admin", False) or user.card_key == "AIGC888888")
 
 
 def get_user_word_session(
+    request: Request,
     session_id: str,
     card_key: Optional[str] = Query(None),
     db: Session = Depends(get_db)
@@ -92,7 +63,7 @@ def get_user_word_session(
     if not user:
         raise HTTPException(status_code=401, detail="无效的卡密")
 
-    session = get_session(session_id)
+    session = session_summary(session_id) if request.scope["route"].name == "get_word_session_progress" else get_session(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
 
@@ -160,10 +131,23 @@ async def upload_docx(
 
 
 @router.get("/session/{session_id}/progress")
-async def get_word_session_progress(session_and_user: tuple = Depends(get_user_word_session)):
+async def get_word_session_progress(
+    session_and_user: tuple = Depends(get_user_word_session),
+    since: Optional[int] = Query(None, ge=0),
+):
     """获取 Word 会话的优化处理进度（与 txt 优化进度接口对齐）"""
     session, _ = session_and_user
+    changes = {}
+    if since is not None and session.get("current_position", 0) > since:
+        current = get_session(session["session_id"])
+        if current:
+            changes = {
+                s["id"]: {"suggestions": s["suggestions"], "reason": s.get("reason")}
+                for p in current["paragraphs"] for s in p["sentences"]
+                if s.get("generated_position", 0) > since
+            }
     return {
+        "changes": changes,
         "session_id": session["session_id"],
         "filename": session.get("filename"),
         "processing_mode": session.get("processing_mode", "paper_polish_enhance"),
@@ -182,6 +166,18 @@ async def get_word_session_progress(session_and_user: tuple = Depends(get_user_w
 async def get_word_session(session_and_user: tuple = Depends(get_user_word_session)):
     """获取会话当前状态与文档数据"""
     session, _ = session_and_user
+    return session
+
+
+@router.post("/session/{session_id}/retry")
+async def retry_word(background_tasks: BackgroundTasks, session_and_user: tuple = Depends(get_user_word_session)):
+    existing, _ = session_and_user
+    sid = existing["session_id"]
+    if (session_summary(sid) or {}).get("status") != "failed":
+        raise HTTPException(status_code=409, detail="当前任务无需重试")
+    session = merge_suggestions(sid, {}, status="processing", current_stage="generating", current_position=0,
+                                error_message=None, completed_at=None)
+    background_tasks.add_task(process_word_session_full, sid)
     return session
 
 
@@ -225,11 +221,14 @@ async def generate_suggestion_for_sentence(
         base_url=settings.POLISH_BASE_URL
     )
 
-    res = await generate_3_suggestions(target_sentence["original_text"], target_context, ai_service, mode=mode)
-    target_sentence["reason"] = res.get("reason", "高危AI模板句式")
-    target_sentence["suggestions"] = res.get("suggestions", [])
-
-    save_session(session)
+    try:
+        res = await generate_3_suggestions(target_sentence["original_text"], target_context, ai_service, mode=mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    updated = merge_suggestions(session_id, {req.sentence_id: res}, overwrite=True)
+    if not updated:
+        raise HTTPException(status_code=404, detail="会话已删除")
+    target_sentence = next(s for p in updated["paragraphs"] for s in p["sentences"] if s["id"] == req.sentence_id)
 
     return {
         "sentence_id": req.sentence_id,
@@ -284,6 +283,8 @@ async def get_word_docx_file(session_and_user: tuple = Depends(get_user_word_ses
     session_id = session["session_id"]
     try:
         stream = export_modified_docx(session_id)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
@@ -309,6 +310,8 @@ async def export_word(session_and_user: tuple = Depends(get_user_word_session)):
     session_id = session["session_id"]
     try:
         stream = export_modified_docx(session_id)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:

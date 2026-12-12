@@ -18,7 +18,7 @@ def get_env_file_path():
     """获取 .env 文件路径，支持环境变量、容器根目录与父目录候选探测"""
     # 1. 优先环境变量
     env_from_os = os.environ.get("ENV_FILE")
-    if env_from_os and os.path.exists(env_from_os):
+    if env_from_os and os.path.isfile(env_from_os):
         return env_from_os
 
     # 2. 常见候选路径
@@ -30,7 +30,7 @@ def get_env_file_path():
         os.path.join(os.getcwd(), '.env'),
     ]
     for p in candidates:
-        if os.path.exists(p):
+        if os.path.isfile(p):
             return p
 
     return candidates[0]
@@ -62,7 +62,7 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://IP:6379/0"
     
     # OpenAI API 配置
-    OPENAI_API_KEY: str = "sk-d76813e3135e23929497e7486f0bae98"
+    OPENAI_API_KEY: str = ""
     OPENAI_BASE_URL: str = "http://172.17.0.1:8317/v1"
     
     # 第一阶段模型配置 (论文润色)

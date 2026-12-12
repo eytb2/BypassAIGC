@@ -1,17 +1,30 @@
 services:
   bypass-aigc:
     image: bypass-aigc:latest
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: .
     container_name: bypass-aigc
     restart: unless-stopped
     ports:
       - "9800:9800"
     volumes:
       - ./data:/app/data
-      - ./package/.env:/app/.env
-      - ./package/ai_polish.db:/app/ai_polish.db
+      - type: bind
+        source: ./package/.env
+        target: /app/.env
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./package/ai_polish.db
+        target: /app/ai_polish.db
+        bind:
+          create_host_path: false
     environment:
-      - SERVER_HOST=0.0.0.0
-      - SERVER_PORT=9800
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: 9800
+      DATA_DIR: /app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9800/health', timeout=3)"]
+      interval: 30s
+      start_period: 30s
+      timeout: 5s
+      retries: 3

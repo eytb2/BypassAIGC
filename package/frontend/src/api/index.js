@@ -128,7 +128,7 @@ export const optimizationAPI = {
   getStreamUrl: (sessionId) => {
     const cardKey = localStorage.getItem('cardKey');
     const baseUrl = api.defaults.baseURL || '/api';
-    return `${baseUrl}/optimization/sessions/${sessionId}/stream?card_key=${cardKey}`;
+    return `${baseUrl}/optimization/sessions/${sessionId}/stream?card_key=${encodeURIComponent(cardKey)}`;
   },
 };
 
@@ -202,7 +202,7 @@ export const wordFormatterAPI = {
   getStreamUrl: (jobId) => {
     const cardKey = localStorage.getItem('cardKey');
     const baseUrl = api.defaults.baseURL || '/api';
-    return `${baseUrl}/word-formatter/jobs/${jobId}/stream?card_key=${cardKey}`;
+    return `${baseUrl}/word-formatter/jobs/${jobId}/stream?card_key=${encodeURIComponent(cardKey)}`;
   },
 
   // Preprocess text
@@ -233,7 +233,7 @@ export const wordFormatterAPI = {
   getPreprocessStreamUrl: (jobId) => {
     const cardKey = localStorage.getItem('cardKey');
     const baseUrl = api.defaults.baseURL || '/api';
-    return `${baseUrl}/word-formatter/preprocess/${jobId}/stream?card_key=${cardKey}`;
+    return `${baseUrl}/word-formatter/preprocess/${jobId}/stream?card_key=${encodeURIComponent(cardKey)}`;
   },
 
   // Get preprocess result
@@ -288,7 +288,8 @@ export const wordOptAPI = {
     });
   },
   getSession: (sessionId) => api.get(`/word-opt/session/${sessionId}`),
-  getSessionProgress: (sessionId) => api.get(`/word-opt/session/${sessionId}/progress`),
+  retrySession: (sessionId) => api.post(`/word-opt/session/${sessionId}/retry`),
+  getSessionProgress: (sessionId, since) => api.get(`/word-opt/session/${sessionId}/progress`, { params: { since } }),
   generateSuggestion: (sessionId, sentenceId, force = false) =>
     api.post(`/word-opt/session/${sessionId}/generate-suggestion`, { sentence_id: sentenceId, force }, { timeout: 60000 }),
   applySuggestion: (sessionId, sentenceId, selectedText, suggestionId) =>

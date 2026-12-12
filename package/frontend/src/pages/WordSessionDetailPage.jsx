@@ -278,15 +278,50 @@ const WordSessionDetailPageContent = () => {
     loadSession(true);
   }, [loadSession]);
 
-  // 后台全量分析时轮询更新状态
+  // 处理中仅同步进度，完成或失败后再读取最新建议。
   useEffect(() => {
-    if (session?.status === 'processing') {
-      const interval = setInterval(() => {
-        loadSession(false);
-      }, 2500);
-      return () => clearInterval(interval);
+    if (session?.status !== 'processing') return;
+    let stopped = false;
+    let since = session.current_position || 0;
+    let timer;
+    const poll = async () => {
+      try {
+        const { data } = await wordOptAPI.getSessionProgress(sessionId, since);
+        if (stopped) return;
+        if (data.status !== 'processing') {
+          await loadSession(false);
+          return;
+        }
+        since = data.current_position;
+        const changes = data.changes || {};
+        setSession(prev => {
+          if (!prev || prev.status !== 'processing') return prev;
+          const paragraphs = Object.keys(changes).length ? prev.paragraphs.map(p => ({
+            ...p, sentences: p.sentences.map(s => changes[s.id] && !s.suggestions?.length
+              ? { ...s, ...changes[s.id] } : s),
+          })) : prev.paragraphs;
+          return { ...prev, paragraphs, progress: data.progress, current_position: data.current_position };
+        });
+      } catch (err) {
+        if (err.response?.status === 404) {
+          navigate('/workspace');
+          return;
+        }
+      }
+      if (!stopped) timer = setTimeout(poll, 2500);
+    };
+    timer = setTimeout(poll, 2500);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [session?.status, sessionId, loadSession, navigate]);
+
+  const retryMissing = async () => {
+    try {
+      const { data } = await wordOptAPI.retrySession(sessionId);
+      setSession(data);
+    } catch (err) {
+      toast.error(err.response?.data?.detail || '重试失败，请稍后再试');
     }
-  }, [session?.status, loadSession]);
+  };
 
   // 2. 收集所有可优化的红句/绿句列表
   const allModSentences = useMemo(() => {
@@ -376,7 +411,7 @@ const WordSessionDetailPageContent = () => {
     setIsCustomMode(false);
     setCustomText('');
 
-    if (sentence.needs_mod && (!sentence.suggestions || sentence.suggestions.length === 0)) {
+    if (session.status === 'completed' && sentence.needs_mod && (!sentence.suggestions || sentence.suggestions.length === 0)) {
       handleGenerateSuggestions(sentence.id, false);
     }
   }, [selectedSentenceId, handleGenerateSuggestions]);
@@ -830,7 +865,7 @@ const WordSessionDetailPageContent = () => {
           </div>
 
           {/* 会话状态徽章 (大屏展示) */}
-          {session.status === 'processing' ? (
+          {session.status === 'failed' ? null : session.status === 'processing' ? (
             <div className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 text-[12px] font-semibold border border-amber-200 flex-shrink-0">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
               <span>全量检索中 {Number(session.progress || 0).toFixed(0)}%</span>
@@ -931,6 +966,15 @@ const WordSessionDetailPageContent = () => {
           )}
         </button>
       </div>
+
+      {session.status === 'failed' && (
+        <div role="alert" className="flex items-center justify-between gap-3 bg-amber-50 px-4 py-2 text-sm text-amber-900">
+          <span>{session.error_message || '部分建议未生成，原文已保留'}</span>
+          <button className="shrink-0 rounded-lg bg-amber-800 px-3 py-1.5 text-white" onClick={retryMissing}>
+            重试未完成部分
+          </button>
+        </div>
+      )}
 
       {/* 处理中顶部通知横幅 */}
       {session.status === 'processing' && (
@@ -1241,7 +1285,7 @@ const WordSessionDetailPageContent = () => {
                     </div>
                   ) : (
                     <div className="py-8 text-center bg-gray-50 rounded-xl">
-                      <p className="text-[13px] text-gray-500 mb-2">未获取到改写建议</p>
+                      <p className="text-[13px] text-gray-500 mb-2">{session.status === 'processing' ? '正在排队生成建议' : '未获取到改写建议'}</p>
                       <button
                         onClick={() => handleGenerateSuggestions(selectedSentenceData.sentence.id)}
                         className="text-[13px] text-ios-blue underline"

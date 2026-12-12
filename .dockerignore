@@ -1,0 +1,12 @@
+.git
+**/__pycache__
+**/node_modules
+**/.env*
+**/*.db*
+**/data
+**/dist
+**/build
+.venv
+env.239
+*.md
+!package/frontend/public/*.md

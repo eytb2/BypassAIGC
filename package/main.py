@@ -27,7 +27,9 @@ else:
 os.chdir(APP_DIR)
 
 # 设置环境变量指向 exe 同目录的 .env 文件
-ENV_FILE = os.path.join(APP_DIR, '.env')
+ENV_FILE = os.environ.get('ENV_FILE') or os.path.join(APP_DIR, '.env')
+if os.path.isdir(ENV_FILE):
+    raise RuntimeError('ENV_FILE 必须指向配置文件，不能是目录')
 os.environ['ENV_FILE'] = ENV_FILE
 DB_FILE = os.path.join(APP_DIR, 'ai_polish.db')
 
@@ -87,7 +89,16 @@ app = FastAPI(
 )
 
 # 添加 Gzip 压缩中间件以减少响应体积
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+class ResponseCompression(GZipMiddleware):
+    async def __call__(self, scope, receive, send):
+        # 旧版 Starlette 的 GZip 会缓冲 SSE，导致增量内容无法及时到达。
+        if scope.get("path", "").endswith("/stream"):
+            await self.app(scope, receive, send)
+        else:
+            await super().__call__(scope, receive, send)
+
+
+app.add_middleware(ResponseCompression, minimum_size=1000)
 
 # CORS 配置
 app.add_middleware(
@@ -131,6 +142,8 @@ async def startup_event():
     
     # 初始化数据库
     init_db()
+    from app.services.word_opt_service import recover_interrupted_sessions
+    recover_interrupted_sessions()
     
     db = SessionLocal()
     try:
@@ -492,7 +505,8 @@ def main():
             host=host,
             port=port,
             log_level="info",
-            access_log=True
+            # 请求参数含卡密，避免写入容器访问日志。
+            access_log=False
         )
     except KeyboardInterrupt:
         print("\n\n👋 服务已停止")

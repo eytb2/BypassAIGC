@@ -170,9 +170,9 @@ sequenceDiagram
 * **默认降级链定义**:
   ```python
   DEFAULT_FALLBACK_CHAIN = [
-      {"name": "gemini-3.8-max", "model": "gemini-3.8-flash-high", "base_url": "http://172.17.0.1:8317/v1", "api_key": "sk-d76813e3135e23929497e7486f0bae98"},
-      {"name": "qwen3.8", "model": "Qwen3.8-Max-finest", "base_url": "http://172.17.0.1:8317/v1", "api_key": "sk-d76813e3135e23929497e7486f0bae98"},
-      {"name": "glm5.3", "model": "glm-5.3", "base_url": "http://172.17.0.1:8088/v1", "api_key": "sk-d538b8f005c1b2d503e0b7442ddc709135fd28076765c968a900871600563d0b"}
+      {"name": "gemini-3.8-max", "model": "gemini-3.8-flash-high", "base_url": "http://172.17.0.1:8317/v1", "api_key": "YOUR_API_KEY"},
+      {"name": "qwen3.8", "model": "Qwen3.8-Max-finest", "base_url": "http://172.17.0.1:8317/v1", "api_key": "YOUR_API_KEY"},
+      {"name": "glm5.3", "model": "glm-5.3", "base_url": "http://172.17.0.1:8088/v1", "api_key": "YOUR_API_KEY"}
   ]
   ```
 * **别名解析表 (`MODEL_ALIASES`)**: 兼容 `gemini-3.8-max`、`gemini-3.8`、`qwen3.8`、`glm5.3` 等名称。
@@ -231,27 +231,27 @@ SERVER_PORT=9800
 REDIS_URL=redis://localhost:6379/0
 
 # 主模型配置 (默认优先使用 Gemini 3.8 Max)
-OPENAI_API_KEY=sk-d76813e3135e23929497e7486f0bae98
+OPENAI_API_KEY=YOUR_API_KEY
 OPENAI_BASE_URL=http://172.17.0.1:8317/v1
 
 POLISH_MODEL=gemini-3.8-max
-POLISH_API_KEY=sk-d76813e3135e23929497e7486f0bae98
+POLISH_API_KEY=YOUR_API_KEY
 POLISH_BASE_URL=http://172.17.0.1:8317/v1
 
 ENHANCE_MODEL=gemini-3.8-max
-ENHANCE_API_KEY=sk-d76813e3135e23929497e7486f0bae98
+ENHANCE_API_KEY=YOUR_API_KEY
 ENHANCE_BASE_URL=http://172.17.0.1:8317/v1
 
 EMOTION_MODEL=gemini-3.8-max
-EMOTION_API_KEY=sk-d76813e3135e23929497e7486f0bae98
+EMOTION_API_KEY=YOUR_API_KEY
 EMOTION_BASE_URL=http://172.17.0.1:8317/v1
 
 COMPRESSION_MODEL=gemini-3.8-max
-COMPRESSION_API_KEY=sk-d76813e3135e23929497e7486f0bae98
+COMPRESSION_API_KEY=YOUR_API_KEY
 COMPRESSION_BASE_URL=http://172.17.0.1:8317/v1
 
 # 模型后备重试降级链 (优先 gemini-3.8-max -> fallback qwen3.8 -> fallback glm5.3)
-MODEL_FALLBACK_CHAIN=[{"name":"gemini-3.8-max","model":"gemini-3.8-flash-high","base_url":"http://172.17.0.1:8317/v1","api_key":"sk-d76813e3135e23929497e7486f0bae98"},{"name":"qwen3.8","model":"Qwen3.8-Max-finest","base_url":"http://172.17.0.1:8317/v1","api_key":"sk-d76813e3135e23929497e7486f0bae98"},{"name":"glm5.3","model":"glm-5.3","base_url":"http://172.17.0.1:8088/v1","api_key":"sk-d538b8f005c1b2d503e0b7442ddc709135fd28076765c968a900871600563d0b"}]
+MODEL_FALLBACK_CHAIN=[{"name":"gemini-3.8-max","model":"gemini-3.8-flash-high","base_url":"http://172.17.0.1:8317/v1","api_key":"YOUR_API_KEY"},{"name":"qwen3.8","model":"Qwen3.8-Max-finest","base_url":"http://172.17.0.1:8317/v1","api_key":"YOUR_API_KEY"},{"name":"glm5.3","model":"glm-5.3","base_url":"http://172.17.0.1:8088/v1","api_key":"YOUR_API_KEY"}]
 
 # 并发与频控
 MAX_CONCURRENT_USERS=7
@@ -259,11 +259,11 @@ API_REQUEST_INTERVAL=1
 HISTORY_COMPRESSION_THRESHOLD=2000
 
 # 安全密钥
-SECRET_KEY=please-change-this-to-a-random-string-32-chars
+SECRET_KEY=CHANGE_ME
 ALGORITHM=HS256
 ACCESS_TOKEN_EXPIRE_MINUTES=60
 ADMIN_USERNAME=admin
-ADMIN_PASSWORD=please-change-this-password
+ADMIN_PASSWORD=CHANGE_ME
 DEFAULT_USAGE_LIMIT=1
 SEGMENT_SKIP_THRESHOLD=15
 ```

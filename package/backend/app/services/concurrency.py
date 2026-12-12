@@ -57,6 +57,12 @@ class ConcurrencyManager:
             
             return session_id in self.active_sessions
     
+    async def cancel_waiting(self, session_id: str):
+        async with self._condition:
+            if session_id in self.queue:
+                self.queue.remove(session_id)
+                self._condition.notify_all()
+
     async def release(self, session_id: str):
         """释放执行权限"""
         async with self._condition:

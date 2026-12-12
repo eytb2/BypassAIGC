@@ -103,27 +103,8 @@ def remove_thinking_tags(text: str) -> str:
     return text.strip()
 
 
-# 系统默认模型后备降级链：优先 gemini-3.8-max -> fallback qwen3.8 -> fallback glm5.3
-DEFAULT_FALLBACK_CHAIN = [
-    {
-        "name": "gemini-3.8-max",
-        "model": "gemini-3.8-flash-high",
-        "base_url": "http://172.17.0.1:8317/v1",
-        "api_key": "sk-d76813e3135e23929497e7486f0bae98",
-    },
-    {
-        "name": "qwen3.8",
-        "model": "Qwen3.8-Max-finest",
-        "base_url": "http://172.17.0.1:8317/v1",
-        "api_key": "sk-d76813e3135e23929497e7486f0bae98",
-    },
-    {
-        "name": "glm5.3",
-        "model": "glm-5.3",
-        "base_url": "http://172.17.0.1:8088/v1",
-        "api_key": "sk-d538b8f005c1b2d503e0b7442ddc709135fd28076765c968a900871600563d0b",
-    },
-]
+# 备用服务仅由部署环境显式配置。
+DEFAULT_FALLBACK_CHAIN = []
 
 MODEL_ALIASES = {
     # Gemini 3.8 别名映射

@@ -1,9 +1,9 @@
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request, Query
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
 from sqlalchemy.orm import Session, defer
 from sqlalchemy import func, and_, or_, case
 from typing import List, Optional
 import json
-from app.database import get_db
+from app.database import get_db, SessionLocal
 from app.models.models import User, OptimizationSession, OptimizationSegment, ChangeLog
 from app.schemas import (
     OptimizationCreate, SessionResponse, SessionDetailResponse,
@@ -14,7 +14,6 @@ from app.services.concurrency import concurrency_manager
 from app.services.stream_manager import stream_manager
 from app.utils.auth import generate_session_id
 from datetime import datetime
-import asyncio
 from app.config import settings
 from sse_starlette.sse import EventSourceResponse
 
@@ -53,17 +52,11 @@ def get_user_session(session_id: str, user: User, db: Session) -> OptimizationSe
     return session
 
 
-async def run_optimization(session_id: int, db: Session):
-    """后台运行优化任务"""
-    session_obj = db.query(OptimizationSession).filter(
-        OptimizationSession.id == session_id
-    ).first()
-    
-    if not session_obj:
-        return
-    
-    service = OptimizationService(db, session_obj)
-    await service.start_optimization()
+async def run_optimization(session_id: int):
+    with SessionLocal() as db:
+        session_obj = db.get(OptimizationSession, session_id)
+        if session_obj and session_obj.status == "queued":
+            await OptimizationService(db, session_obj).start_optimization()
 
 
 @router.post("/start", response_model=SessionResponse)
@@ -125,7 +118,7 @@ async def start_optimization(
     db.refresh(session)
     
     # 添加后台任务
-    background_tasks.add_task(run_optimization, session.id, db)
+    background_tasks.add_task(run_optimization, session.id)
     
     return session
 
@@ -243,7 +236,6 @@ async def get_session_progress(
 @router.get("/sessions/{session_id}/stream")
 async def stream_session_progress(
     session_id: str,
-    request: Request,
     card_key: str,  # 简单的鉴权，实际可能需要更严格的检查
     db: Session = Depends(get_db)
 ):
@@ -255,18 +247,16 @@ async def stream_session_progress(
     async def event_generator():
         queue = await stream_manager.connect(session_id)
         try:
+            with SessionLocal() as fresh:
+                status = fresh.query(OptimizationSession.status).filter_by(session_id=session_id).scalar()
+            if status not in ("processing", "queued"):
+                yield json.dumps({"type": "finished"})
+                return
             while True:
-                if await request.is_disconnected():
+                message = await queue.get()
+                yield message
+                if json.loads(message)["type"] == "finished":
                     break
-                
-                # 从队列获取消息，设置超时以便检查连接状态
-                try:
-                    message = await asyncio.wait_for(queue.get(), timeout=1.0)
-                    yield message
-                except asyncio.TimeoutError:
-                    # 发送心跳注释以保持连接活跃
-                    yield ": keep-alive\n\n"
-                    
         finally:
             await stream_manager.disconnect(session_id, queue)
 
@@ -385,6 +375,8 @@ async def delete_session(
     user = get_current_user(card_key, db)
     session = get_user_session(session_id, user, db)
     
+    if session_id in OptimizationService.running:
+        raise HTTPException(status_code=409, detail="请先停止任务并等待处理结束")
     db.delete(session)
     db.commit()
     
@@ -405,13 +397,16 @@ async def retry_session(
     if session.status not in ["failed", "stopped"]:
         raise HTTPException(status_code=400, detail="仅可对失败或已停止的会话执行重试")
 
+    if session_id in OptimizationService.running:
+        raise HTTPException(status_code=409, detail="上一个任务正在停止，请稍后重试")
+
     # 保留历史错误信息
     old_error = session.error_message or "未知错误"
     session.status = "queued"
     session.error_message = f"[重试中] 上次失败原因: {old_error}"
     db.commit()
 
-    background_tasks.add_task(run_optimization, session.id, db)
+    background_tasks.add_task(run_optimization, session.id)
 
     return {"message": "已重新排队处理未完成段落"}
 
@@ -434,4 +429,5 @@ async def stop_session(
     session.error_message = "用户手动停止"
     db.commit()
 
+    await concurrency_manager.cancel_waiting(session_id)
     return {"message": "会话已停止"}

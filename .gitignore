@@ -62,3 +62,9 @@ package/build/
 
 参考项目/
 .ace-tool/
+
+# Runtime files
+/data/
+/package/backend/data/
+.env.bak*
+*.db-*

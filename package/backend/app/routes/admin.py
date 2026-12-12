@@ -267,6 +267,7 @@ async def admin_stop_session(
     session.error_message = "管理员手动停止"
     db.commit()
     
+    await concurrency_manager.cancel_waiting(session_id)
     return {"message": "会话已停止"}
 
 

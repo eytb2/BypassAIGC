@@ -20,11 +20,13 @@ const SessionDetailPage = () => {
 
   useEffect(() => {
     let eventSource = null;
+    let disposed = false;
     
     const initializeSession = async () => {
       // 先加载数据
-      await loadSessionDetail();
+      const status = await loadSessionDetail();
       await loadChanges();
+      if (disposed || !['processing', 'queued'].includes(status)) return;
       
       // 数据加载完成后再建立 SSE 连接
       const streamUrl = optimizationAPI.getStreamUrl(sessionId);
@@ -36,7 +38,11 @@ const SessionDetailPage = () => {
           if (data.type === 'content') {
             handleStreamUpdate(data);
           } else if (data.type === 'history_compressed') {
-            toast.info(data.message);
+            toast(data.message);
+          } else if (data.type === 'finished') {
+            eventSource.close();
+            loadSessionDetail();
+            loadChanges();
           }
         } catch (error) {
           console.error('Error parsing SSE data:', error);
@@ -44,14 +50,14 @@ const SessionDetailPage = () => {
       };
 
       eventSource.onerror = (error) => {
-        console.error('SSE Error:', error);
-        eventSource.close();
+        console.warn('实时连接中断，等待自动重连', error);
       };
     };
     
     initializeSession();
     
     return () => {
+      disposed = true;
       if (eventSource) {
         eventSource.close();
       }
@@ -75,9 +81,9 @@ const SessionDetailPage = () => {
       
       // 更新内容
       if (data.stage === 'polish' || data.stage === 'emotion_polish') {
-        segment.polished_text = (segment.polished_text || "") + data.content;
+        segment.polished_text = data.full_text ?? ((segment.polished_text || "") + data.content);
       } else if (data.stage === 'enhance') {
-        segment.enhanced_text = (segment.enhanced_text || "") + data.content;
+        segment.enhanced_text = data.full_text ?? ((segment.enhanced_text || "") + data.content);
       }
       
       // 标记为处理中（如果尚未标记）
@@ -103,6 +109,7 @@ const SessionDetailPage = () => {
       const response = await optimizationAPI.getSessionDetail(sessionId);
       setSession(response.data);
       setSegments(response.data.segments || []);
+      return response.data.status;
     } catch (error) {
       toast.error('加载会话详情失败');
       navigate('/workspace');

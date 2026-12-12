@@ -5,6 +5,7 @@ import json
 import uuid
 import time
 import logging
+from functools import lru_cache
 from typing import List, Dict, Any, Optional
 from datetime import datetime
 import docx
@@ -14,7 +15,10 @@ from app.config import settings
 from app.services.ai_service import AIService, remove_thinking_tags
 
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "word_sessions")
+DATA_DIR = os.path.join(
+    os.environ.get("DATA_DIR") or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "data"),
+    "word_sessions",
+)
 os.makedirs(DATA_DIR, exist_ok=True)
 
 
@@ -163,45 +167,23 @@ MODE_CONFIGS = {
 }
 
 
-def replace_text_in_paragraph(p: docx.text.paragraph.Paragraph, old_text: str, new_text: str) -> bool:
-    """在 docx 段落中原位替换文字，并尽最大可能保留原有 runs 的字体、加粗等样式格式"""
-    if old_text not in p.text:
-        return False
-    
-    full_text = "".join(run.text for run in p.runs)
-    if old_text not in full_text:
-        p.text = p.text.replace(old_text, new_text)
-        return True
-
-    for run in p.runs:
-        if old_text in run.text:
-            run.text = run.text.replace(old_text, new_text)
-            return True
-
-    start = full_text.find(old_text)
+def replace_text_in_paragraph(p, start: int, old_text: str, new_text: str):
+    """按原始字符位置替换，调用方从后往前应用，避免重复句误匹配。"""
+    runs = p.runs
+    text = "".join(run.text for run in runs)
     end = start + len(old_text)
-    curr = 0
-    first_modified = False
-
-    for run in p.runs:
-        run_len = len(run.text)
-        run_start = curr
-        run_end = curr + run_len
-        curr = run_end
-
-        if run_end <= start or run_start >= end:
-            continue
-
-        overlap_start = max(0, start - run_start)
-        overlap_end = min(run_len, end - run_start)
-
-        if not first_modified:
-            run.text = run.text[:overlap_start] + new_text + run.text[overlap_end:]
-            first_modified = True
-        else:
-            run.text = run.text[:overlap_start] + run.text[overlap_end:]
-
-    return True
+    if not old_text or text[start:end] != old_text or text != p.text:
+        raise ValueError("段落包含无法安全定位的内容，请检查原文后重试")
+    offset = 0
+    for run in runs:
+        value = run.text
+        right = offset + len(value)
+        if right > start and offset < end and value:
+            insert = new_text if offset <= start else ""
+            run.text = value[:max(0, start - offset)] + insert + value[end - offset:]
+        if right >= end:
+            break
+        offset = right
 
 
 def split_paragraph_into_spans(
@@ -401,12 +383,12 @@ def save_session(session_data: Dict[str, Any]):
     """持久化会话数据到 json 文件（使用原子写入，杜绝并发读取冲突或界面卡顿）"""
     session_id = session_data["session_id"]
     session_dir = os.path.join(DATA_DIR, session_id)
-    os.makedirs(session_dir, exist_ok=True)
+    # 目录只在上传时创建，迟到的写入不能复活已删除会话。
     json_path = os.path.join(session_dir, "session.json")
     tmp_path = os.path.join(session_dir, f"session_{uuid.uuid4().hex[:8]}.tmp")
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(session_data, f, ensure_ascii=False, indent=2)
+            json.dump(session_data, f, ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp_path, json_path)
     except Exception as e:
         if os.path.exists(tmp_path):
@@ -438,6 +420,24 @@ def get_session(session_id: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+@lru_cache(maxsize=512)
+def _read_summary(path, mtime_ns, inode):
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    data.pop("paragraphs", None)
+    data.pop("card_key", None)
+    return data
+
+
+def session_summary(session_id):
+    path = os.path.join(DATA_DIR, session_id, "session.json")
+    try:
+        stat = os.stat(path)
+        return _read_summary(path, stat.st_mtime_ns, stat.st_ino).copy()
+    except FileNotFoundError:
+        return None
+
+
 def list_sessions(
     user_id: Optional[int] = None,
     is_admin: bool = False,
@@ -450,53 +450,49 @@ def list_sessions(
         return sessions
 
     for d in os.listdir(DATA_DIR):
-        json_path = os.path.join(DATA_DIR, d, "session.json")
-        if os.path.isfile(json_path):
-            try:
-                with open(json_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    s_user_id = data.get("user_id")
-
-                    # 权限过滤：非管理员只能查看属于自己的会话
-                    if not is_admin:
-                        # 历史未标记数据默认归管理员，普通用户不可见
-                        if s_user_id is None or s_user_id != user_id:
-                            continue
-
-                    # 计算展示用邮箱（管理员视角下展示邮箱而非卡密）
-                    email = data.get("user_email")
-                    if not email and user_dict and s_user_id in user_dict:
-                        email = user_dict[s_user_id].get("email")
-                    if not email:
-                        if user_dict and s_user_id in user_dict and user_dict[s_user_id].get("is_admin"):
-                            email = "管理员自建"
-                        elif s_user_id == 1 or data.get("card_key") == "AIGC888888":
-                            email = "管理员自建"
-                        else:
-                            email = "未绑定邮箱"
-
-                    if is_admin and email_filter and email_filter != "all":
-                        if email != email_filter:
-                            continue
-
-                    sessions.append({
-                        "session_id": data["session_id"],
-                        "filename": data["filename"],
-                        "created_at": data.get("created_at"),
-                        "processing_mode": data.get("processing_mode", "paper_polish_enhance"),
-                        "status": data.get("status", "completed"),
-                        "progress": data.get("progress", 100.0),
-                        "current_stage": data.get("current_stage", "completed"),
-                        "current_position": data.get("current_position", 0),
-                        "total_to_process": data.get("total_to_process", data.get("need_mod_count", 0)),
-                        "need_mod_count": data.get("need_mod_count", 0),
-                        "modified_count": data.get("modified_count", 0),
-                        "total_paragraphs": data.get("total_paragraphs", 0),
-                        "user_id": s_user_id,
-                        "user_email": email
-                    })
-            except Exception:
+        try:
+            data = session_summary(d)
+            if not data:
                 continue
+            s_user_id = data.get("user_id")
+            # 权限过滤：非管理员只能查看属于自己的会话
+            if not is_admin:
+                # 历史未标记数据默认归管理员，普通用户不可见
+                if s_user_id is None or s_user_id != user_id:
+                    continue
+            # 计算展示用邮箱（管理员视角下展示邮箱而非卡密）
+            email = data.get("user_email")
+            if not email and user_dict and s_user_id in user_dict:
+                email = user_dict[s_user_id].get("email")
+            if not email:
+                if user_dict and s_user_id in user_dict and user_dict[s_user_id].get("is_admin"):
+                    email = "管理员自建"
+                elif s_user_id == 1:
+                    email = "管理员自建"
+                else:
+                    email = "未绑定邮箱"
+            if is_admin and email_filter and email_filter != "all":
+                if email != email_filter:
+                    continue
+            sessions.append({
+                "session_id": data["session_id"],
+                "filename": data["filename"],
+                "created_at": data.get("created_at"),
+                "processing_mode": data.get("processing_mode", "paper_polish_enhance"),
+                "status": data.get("status", "completed"),
+                "progress": data.get("progress", 100.0),
+                "current_stage": data.get("current_stage", "completed"),
+                "current_position": data.get("current_position", 0),
+                "total_to_process": data.get("total_to_process", data.get("need_mod_count", 0)),
+                "need_mod_count": data.get("need_mod_count", 0),
+                "modified_count": data.get("modified_count", 0),
+                "total_paragraphs": data.get("total_paragraphs", 0),
+                "user_id": s_user_id,
+                "user_email": email
+            })
+        except (OSError, ValueError, KeyError):
+            logging.exception("读取 Word 会话摘要失败")
+            continue
 
     sessions.sort(key=lambda x: x["created_at"], reverse=True)
     return sessions
@@ -519,74 +515,84 @@ def delete_session(session_id: str, user_id: Optional[int] = None, is_admin: boo
     return False
 
 
+def recover_interrupted_sessions():
+    """单进程服务重启后保留已有成果，不自动重新调用付费模型。"""
+    for sid in os.listdir(DATA_DIR):
+        try:
+            summary = session_summary(sid)
+        except (OSError, ValueError, AttributeError):
+            logging.warning("无法读取 Word 会话摘要，已跳过")
+            continue
+        if summary and summary.get("status") == "processing":
+            session = get_session(sid)
+            if session:
+                session.update(status="failed", error_message="上次处理被中断，已保留已有结果")
+                save_session(session)
+
+
+def merge_suggestions(session_id, results, *, overwrite=False, **updates):
+    # 所有写入在同一事件循环内同步完成。跨 await 的模型调用只交回增量。
+    session = get_session(session_id)
+    if session is None:
+        return None
+    for p in session["paragraphs"]:
+        for sentence in p["sentences"]:
+            result = results.get(sentence["id"])
+            if result and (overwrite or not sentence.get("suggestions")):
+                sentence["suggestions"] = result["suggestions"]
+                if "current_position" in updates:
+                    sentence["generated_position"] = updates["current_position"]
+                sentence["reason"] = result.get("reason") or sentence.get("reason")
+    session.update(updates)
+    save_session(session)
+    return session
+
+
 async def process_word_session_full(session_id: str):
-    """后台任务：对整个 Word 文档进行全量 AIGC 检索分析与推荐建议生成（txt同款流程）"""
     session = get_session(session_id)
     if not session:
         return
-
-    ai_service = None
+    targets = [(p, s) for p in session["paragraphs"] for s in p["sentences"]
+               if s.get("needs_mod") and not s.get("is_applied") and not s.get("suggestions")]
+    total = session.get("need_mod_count", len(targets))
+    pending = {}
+    last_save = time.monotonic()
     try:
-        ai_service = AIService(
-            model=settings.POLISH_MODEL,
-            api_key=settings.POLISH_API_KEY,
-            base_url=settings.POLISH_BASE_URL
-        )
-    except Exception as e:
-        print(f"[WARN] process_word_session_full AIService init warning: {e}")
-
-    mode = session.get("processing_mode", "paper_polish_enhance")
-
-    targets = []
-    for p in session.get("paragraphs", []):
-        for s in p.get("sentences", []):
-            if s.get("needs_mod"):
-                targets.append((p, s))
-
-    session["total_to_process"] = len(targets)
-    session["need_mod_count"] = len(targets)
-
-    if not targets:
-        session["status"] = "completed"
-        session["progress"] = 100.0
-        session["current_stage"] = "completed"
-        session["completed_at"] = datetime.utcnow().isoformat()
+        if targets:
+            ai = AIService(model=settings.POLISH_MODEL, api_key=settings.POLISH_API_KEY,
+                           base_url=settings.POLISH_BASE_URL)
+        for idx, (p, sentence) in enumerate(targets, 1):
+            if not os.path.isfile(os.path.join(DATA_DIR, session_id, "session.json")):
+                return
+            try:
+                pending[sentence["id"]] = await generate_3_suggestions(
+                    sentence["original_text"], p["original_text"], ai,
+                    mode=session.get("processing_mode", "paper_polish_enhance"))
+            except Exception:
+                logging.warning("Word 建议生成失败，将保留原句 %s", sentence["id"])
+            # 最多每 8 句或约 10 秒保存一次，首次结果立即可见。
+            if idx == 1 or idx % 8 == 0 or time.monotonic() - last_save >= 10:
+                done = total - len(targets) + idx
+                if not merge_suggestions(session_id, pending, current_stage="generating",
+                                         current_position=done, progress=round(10 + 85 * done / max(total, 1), 1)):
+                    return
+                pending.clear()
+                last_save = time.monotonic()
+        session = merge_suggestions(session_id, pending, current_position=total) if pending else get_session(session_id)
+        if not session:
+            return
+        missing = sum(1 for p in session["paragraphs"] for s in p["sentences"]
+                      if s.get("needs_mod") and not s.get("is_applied") and not s.get("suggestions"))
+        session.update(status="failed" if missing else "completed",
+                       error_message=f"{missing} 处未生成建议，已保留原文" if missing else None,
+                       current_stage="failed" if missing else "completed",
+                       current_position=total - missing,
+                       progress=round(100 * (total - missing) / total, 1) if total else 100,
+                       completed_at=datetime.utcnow().isoformat())
         save_session(session)
-        return
-
-    try:
-        session["current_stage"] = "generating"
-        save_session(session)
-
-        for idx, (p, s) in enumerate(targets):
-            progress = 10.0 + (idx / len(targets)) * 85.0
-            session["progress"] = round(progress, 1)
-            session["current_position"] = idx
-            save_session(session)
-
-            if not s.get("suggestions") or len(s["suggestions"]) < 3:
-                try:
-                    res = await generate_3_suggestions(s["original_text"], p["original_text"], ai_service, mode=mode)
-                    s["reason"] = res.get("reason", "高危AI模板句式")
-                    s["suggestions"] = res.get("suggestions", [])
-                except Exception as err:
-                    print(f"[WARN] generate_3_suggestions error for {s['id']}: {err}")
-
-            save_session(session)
-
-        session["status"] = "completed"
-        session["progress"] = 100.0
-        session["current_stage"] = "completed"
-        session["current_position"] = len(targets)
-        session["completed_at"] = datetime.utcnow().isoformat()
-        save_session(session)
-        print(f"[INFO] Word session {session_id} full processing completed successfully!")
-
-    except Exception as e:
-        print(f"[ERROR] process_word_session_full failed for {session_id}: {e}")
-        session["status"] = "failed"
-        session["error_message"] = str(e)
-        save_session(session)
+    except Exception:
+        logging.exception("Word 后台处理失败")
+        merge_suggestions(session_id, pending, status="failed", error_message="处理失败，可重试剩余句子")
 
 
 async def generate_3_suggestions(
@@ -642,110 +648,17 @@ async def generate_3_suggestions(
                 else:
                     data = {}
 
-            if "suggestions" in data and isinstance(data["suggestions"], list) and len(data["suggestions"]) > 0:
+            suggestions = data.get("suggestions")
+            if isinstance(suggestions, list) and suggestions and all(
+                isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip()
+                for item in suggestions
+            ):
+                for idx, item in enumerate(suggestions, 1):
+                    item["id"] = idx
                 return data
-        except Exception as e:
-            print(f"[ERROR] generate_3_suggestions failed for mode={mode}: {e}")
-
-    # 动态根据当前原句与处理模式生成 3 条备用策略建议
-    clean_txt = original_text.strip("。！？!?，, ")
-    if mode == "paper_polish":
-        return {
-            "reason": "原句学术规范度欠佳，建议通过学术用语规范、精炼句式与强化论述逻辑进行润色。",
-            "suggestions": [
-                {
-                    "id": 1,
-                    "type": "学术规范",
-                    "desc": "规范学术语体与术语，消除口语痕迹",
-                    "text": f"在学术规范视阈下，{clean_txt}，具有显著的理论价值与实践意义。"
-                },
-                {
-                    "id": 2,
-                    "type": "句式精炼",
-                    "desc": "优化长句从属，凝练学术表达",
-                    "text": f"鉴于此，{clean_txt}，进一步夯实了相关研究的逻辑支撑。"
-                },
-                {
-                    "id": 3,
-                    "type": "语篇衔接",
-                    "desc": "强化学术逻辑衔接，增强论证力度",
-                    "text": f"依循这一研究脉络，{clean_txt}。"
-                }
-            ]
-        }
-    elif mode == "paper_enhance":
-        return {
-            "reason": "原句命中AI高频统计模板特征，建议通过倒装重组与剔除套话直接提升原创度。",
-            "suggestions": [
-                {
-                    "id": 1,
-                    "type": "结构重组",
-                    "desc": "倒装与语序重组，打破AI机械句式",
-                    "text": f"从实践逻辑层面考量，{clean_txt}。"
-                },
-                {
-                    "id": 2,
-                    "type": "去痕重写",
-                    "desc": "彻底剔除高频套话，换用实质性论述",
-                    "text": f"立足于实证分析维度，{clean_txt}。"
-                },
-                {
-                    "id": 3,
-                    "type": "逻辑跃迁",
-                    "desc": "提炼核心论点，从宏观视角重构",
-                    "text": f"该研究进路明确表明，{clean_txt}。"
-                }
-            ]
-        }
-    elif mode == "emotion_polish":
-        return {
-            "reason": "原句带有较为机械生硬的AI说教腔调，建议转换为自然真挚的生活化人情味表达。",
-            "suggestions": [
-                {
-                    "id": 1,
-                    "type": "自然真挚",
-                    "desc": "生活化叙述口吻，消除机械说教腔",
-                    "text": f"其实仔细想来，{clean_txt}。"
-                },
-                {
-                    "id": 2,
-                    "type": "细腻描摹",
-                    "desc": "强化细节情绪，让文字更有温度",
-                    "text": f"字里行间流露出的，恰是{clean_txt}。"
-                },
-                {
-                    "id": 3,
-                    "type": "叙事重塑",
-                    "desc": "调整叙事节奏，增强情感共鸣",
-                    "text": f"回过头来看，{clean_txt}，才真正让文字有了温度与共鸣。"
-                }
-            ]
-        }
-    else:
-        # paper_polish_enhance
-        return {
-            "reason": "原句含有模板化句式与AI常见过渡结构，建议重排语序与学术精炼。",
-            "suggestions": [
-                {
-                    "id": 1,
-                    "type": "结构重组",
-                    "desc": "调整语序与主被动结构",
-                    "text": f"在系统性架构设计下，{clean_txt}。"
-                },
-                {
-                    "id": 2,
-                    "type": "学术精炼",
-                    "desc": "剔除模板套话，精炼学术论述",
-                    "text": f"明确将该要素界定为核心研究维度，{clean_txt}。"
-                },
-                {
-                    "id": 3,
-                    "type": "深度重构",
-                    "desc": "综合润色与增强，重塑学术逻辑",
-                    "text": f"以规范化研究范式为导向，{clean_txt}。"
-                }
-            ]
-        }
+        except Exception as exc:
+            raise ValueError("模型未能生成建议，请重试") from exc
+    raise ValueError("未获得有效建议，已保留原文")
 
 
 def apply_sentence_suggestion(
@@ -840,17 +753,22 @@ def export_modified_docx(session_id: str) -> io.BytesIO:
 
     doc = docx.Document(orig_docx_path)
 
+    paragraphs = doc.paragraphs
     for p_data in session["paragraphs"]:
-        p_idx = p_data["index"]
-        if p_idx >= len(doc.paragraphs):
+        edits = []
+        offset = 0
+        for sentence in p_data["sentences"]:
+            original = sentence["original_text"]
+            if sentence.get("is_applied") and sentence["current_text"] != original:
+                edits.append((offset, original, sentence["current_text"]))
+            offset += len(original)
+        if not edits:
             continue
-        p = doc.paragraphs[p_idx]
-
-        for s_data in p_data["sentences"]:
-            if s_data.get("is_applied") and s_data.get("current_text") != s_data.get("original_text"):
-                old_t = s_data["original_text"]
-                new_t = s_data["current_text"]
-                replace_text_in_paragraph(p, old_t, new_t)
+        p = paragraphs[p_data["index"]]
+        if p.text != "".join(s["original_text"] for s in p_data["sentences"]):
+            raise ValueError("原始文档与会话内容不一致，已停止导出")
+        for edit in reversed(edits):
+            replace_text_in_paragraph(p, *edit)
 
     output_stream = io.BytesIO()
     doc.save(output_stream)

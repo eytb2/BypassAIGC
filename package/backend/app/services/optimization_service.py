@@ -20,7 +20,18 @@ from app.config import settings
 MAX_ERROR_MESSAGE_LENGTH = 500
 
 
+class SessionStopped(Exception):
+    pass
+
+
 class OptimizationService:
+    running = set()
+
+    def _check_running(self):
+        self.db.refresh(self.session_obj)
+        if self.session_obj.status == "stopped":
+            raise SessionStopped()
+
     """优化处理服务"""
     
     def __init__(self, db: Session, session_obj: OptimizationSession):
@@ -56,9 +67,9 @@ class OptimizationService:
             
             # 感情文章润色服务
             self.emotion_service = AIService(
-                model=self.session_obj.emotion_model or settings.POLISH_MODEL,
-                api_key=self.session_obj.emotion_api_key or settings.POLISH_API_KEY,
-                base_url=self.session_obj.emotion_base_url or settings.POLISH_BASE_URL
+                model=self.session_obj.emotion_model or settings.EMOTION_MODEL or settings.POLISH_MODEL,
+                api_key=self.session_obj.emotion_api_key or settings.EMOTION_API_KEY or settings.POLISH_API_KEY,
+                base_url=self.session_obj.emotion_base_url or settings.EMOTION_BASE_URL or settings.POLISH_BASE_URL
             )
             
             # 压缩服务
@@ -77,35 +88,22 @@ class OptimizationService:
     
     async def start_optimization(self):
         """开始优化流程"""
+        sid = self.session_obj.session_id
+        if sid in self.running:
+            return
+        self.running.add(sid)
         try:
-            # 初始化AI服务
-            self._init_ai_services()
-
-            # 重置错误状态
-            self.session_obj.error_message = None
-            self.session_obj.failed_segment_index = None
-            self.db.commit()
-            
-            # 获取并发权限
-            acquired = await concurrency_manager.acquire(self.session_obj.session_id)
+            self.db.commit()  # 排队期间不占用数据库连接
+            acquired = await concurrency_manager.acquire(sid)
+            self._check_running()
             if not acquired:
-                self.session_obj.status = "queued"
-                self.db.commit()
-                
-                # 等待获取权限 - acquire 方法内部已包含等待逻辑
-                acquired = await concurrency_manager.acquire(self.session_obj.session_id)
-                if not acquired:
-                    raise Exception("等待并发权限超时")
-            
-            # 更新状态为处理中
+                raise TimeoutError("等待并发权限超时")
+            if self.session_obj.status != "queued":
+                return
             self.session_obj.status = "processing"
+            self.session_obj.error_message = None
             self.db.commit()
-            
-            # 检查是否已存在段落,避免重复创建
-            # 在每次循环前检查会话状态，如果被停止则中断执行
-            self.db.refresh(self.session_obj)
-            if self.session_obj.status == "stopped":
-                raise Exception("会话已被用户停止")
+            self._init_ai_services()
 
             existing_segments = self.db.query(OptimizationSegment).filter(
                 OptimizationSegment.session_id == self.session_obj.id
@@ -151,14 +149,19 @@ class OptimizationService:
             else:
                 raise ValueError(f"不支持的处理模式: {processing_mode}")
             
-            # 完成
+            self._check_running()
             self.session_obj.status = "completed"
             self.session_obj.completed_at = datetime.utcnow()
             self.session_obj.progress = 100.0
             self.session_obj.failed_segment_index = None
             self.db.commit()
             
+        except SessionStopped:
+            return
         except Exception as e:
+            self.db.rollback()
+            if self.session_obj.status == "stopped":
+                return
             self.session_obj.status = "failed"
             # 安全地截断错误信息
             error_msg = str(e)
@@ -169,7 +172,9 @@ class OptimizationService:
             raise
         finally:
             # 释放并发权限
-            await concurrency_manager.release(self.session_obj.session_id)
+            self.running.discard(sid)
+            await concurrency_manager.release(sid)
+            await stream_manager.broadcast(sid, {"type": "finished"})
             # 清理 AI 服务资源
             self._cleanup_ai_services()
     
@@ -205,11 +210,13 @@ class OptimizationService:
             OptimizationSegment.session_id == self.session_obj.id
         ).order_by(OptimizationSegment.segment_index).all()
         
-        # 如果存在失败段落，跳过已完成的段落
-        start_index = 0
-        if self.session_obj.failed_segment_index is not None:
-            start_index = max(self.session_obj.failed_segment_index, 0)
-        
+        # 不同阶段有各自的断点。根据已落库的结果恢复，避免重试时丢失前文。
+        field = "enhanced_text" if stage == "enhance" else "polished_text"
+        start_index = next((i for i, item in enumerate(segments)
+                            if not getattr(item, field)), len(segments))
+        if start_index == len(segments):
+            return
+
         # 历史会话 - 只包含AI的回复内容
         # 只加载 start_index 之前的段落到历史，避免重试时历史与当前处理位置不一致
         history: List[Dict[str, str]] = []
@@ -238,9 +245,7 @@ class OptimizationService:
 
         for idx, segment in enumerate(segments[start_index:], start=start_index):
             # 每次处理段落前检查会话状态
-            self.db.refresh(self.session_obj)
-            if self.session_obj.status == "stopped":
-                raise Exception("会话已被用户停止")
+            self._check_running()
 
             # 更新进度（无论是否跳过都更新）
             self.session_obj.current_position = idx
@@ -329,6 +334,7 @@ class OptimizationService:
                         return response
 
                 output_text = await self._run_with_retry(idx, stage, execute_call)
+                self._check_running()
 
                 if stage in ["polish", "emotion_polish"]:
                     segment.polished_text = output_text
@@ -351,6 +357,7 @@ class OptimizationService:
                 if request_interval > 0 and idx < len(segments) - 1:
                     print(f"[RATE LIMIT] 等待 {request_interval}s 后处理下一段落...", flush=True)
                     await asyncio.sleep(request_interval)
+                    self._check_running()
                 
                 # 检查是否需要压缩历史 - 基于字符数阈值
                 if total_chars > settings.HISTORY_COMPRESSION_THRESHOLD:
@@ -376,7 +383,10 @@ class OptimizationService:
                     # 只在压缩后保存历史，减少数据库写入
                     await self._save_history(history, stage, total_chars)
                 
+            except SessionStopped:
+                raise
             except Exception as e:
+                self._check_running()
                 import traceback
                 error_trace = traceback.format_exc()
                 print(f"[ERROR] Segment {idx} processing failed:", flush=True)
