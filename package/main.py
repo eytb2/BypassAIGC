@@ -130,6 +130,8 @@ app.include_router(prompts.router, prefix="/api")
 app.include_router(optimization.router, prefix="/api")
 app.include_router(word_formatter_router, prefix="/api")
 app.include_router(word_opt.router, prefix="/api")
+from app.routes import word_docs
+app.include_router(word_docs.router, prefix="/api")
 
 
 @app.on_event("startup")

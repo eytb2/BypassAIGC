@@ -1,3 +1,4 @@
+import logging
 import os
 import shutil
 import tempfile
@@ -12,6 +13,7 @@ from app.database import get_db
 from app.models.models import User
 from app.config import settings
 from app.services.ai_service import AIService
+from app.services import word_opt_service
 from app.services.word_opt_service import (
     parse_docx_to_session,
     get_session,
@@ -39,10 +41,12 @@ class ApplySuggestionRequest(BaseModel):
     sentence_id: str
     selected_text: str
     suggestion_id: Optional[int] = None
+    expect_revision: Optional[int] = None
 
 
 class RestoreSentenceRequest(BaseModel):
     sentence_id: str
+    expect_revision: Optional[int] = None
 
 
 def is_admin_user(user: User) -> bool:
@@ -74,17 +78,35 @@ def get_user_word_session(
     return session, user
 
 
+def rethrow_edit_error(exc: Exception, fallback: str) -> HTTPException:
+    """把编辑服务的异常映射为 HTTP 状态：已锁定 423、版本冲突 409、参数错误 400。"""
+    from app.services.word_edit_service import LockedDocumentError, StaleRevisionError
+    if isinstance(exc, LockedDocumentError):
+        return HTTPException(status_code=423, detail=str(exc))
+    if isinstance(exc, StaleRevisionError):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, ValueError):
+        return HTTPException(status_code=400, detail=str(exc))
+    return HTTPException(status_code=500, detail=f"{fallback}: {str(exc)}")
+
+
 @router.post("/upload")
 async def upload_docx(
     file: UploadFile = File(...),
     processing_mode: Optional[str] = Form(None),
     mode_q: Optional[str] = Query(None, alias="processing_mode"),
+    precheck: Optional[str] = Form(None),
     background_tasks: BackgroundTasks = None,
     card_key: Optional[str] = Query(None),
     card_key_f: Optional[str] = Form(None),
     db: Session = Depends(get_db)
 ):
-    """上传 Word (.docx) 文件并初始化降重分析会话"""
+    """上传 Word (.docx) 文件并初始化降重分析会话。
+
+    precheck=1（新版前端）：只解析并在本人范围内做上传预检，不登记文档、不调用模型；
+    用户确认关联后再调用 /session/{id}/link 完成登记并开始生成建议。
+    不传 precheck（旧客户端）：保持原行为，直接作为新文档登记并开始后台生成。
+    """
     if not file.filename.lower().endswith(".docx"):
         raise HTTPException(status_code=400, detail="目前仅支持上传 .docx 格式的 Word 文档")
 
@@ -123,8 +145,44 @@ async def upload_docx(
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
+    from app.services import word_docs_service as docs
+    from app.services import word_fingerprint as fingerprint
+    if (precheck or "").strip().lower() in ("1", "true", "yes"):
+        # 仅预检：比较原件哈希、规范化正文与相似度，不调用模型。
+        # 必须先标记「等待用户确认」再做预检，否则预检中的旧会话归集会把本次上传直接登记成文档。
+        from app.services.word_locks import session_lock
+        from app.services.word_opt_service import save_session
+        session_data["pending_link"] = True
+        session_data["needs_link_confirm"] = True
+        # 预检只是在等待用户确认，并没有在后台处理：不能显示为“处理中”，
+        # 也不能在服务重启时被当作被中断的任务写进历史。
+        session_data["status"] = "pending_confirm"
+        session_data["current_stage"] = "pending_confirm"
+        session_data["progress"] = 100.0
+        session_data["error_message"] = None
+        with session_lock(session_data["session_id"]):
+            save_session(session_data)
+        sha256 = fingerprint.file_sha256(os.path.join(word_opt_service.DATA_DIR, session_data["session_id"], "original.docx"))
+        session_data["precheck"] = docs.precheck_upload(
+            user_id, file.filename, session_data["paragraphs"], sha256=sha256,
+            exclude_session_id=session_data["session_id"])
+        return session_data
+
+    # 旧流程：直接登记为独立文档并开始生成。
+    try:
+        docs.attach_session(user_id, session_data["session_id"])
+    except Exception:
+        logging.exception("Word 上传后登记文档失败")
     # 启动后台全量检索与优化建议生成任务（txt优化同款异步处理机制）
     if background_tasks:
+        from app.services.word_locks import session_lock
+        from app.services.word_opt_service import save_session
+        with session_lock(session_data["session_id"]):
+            current = get_session(session_data["session_id"])
+            if current is not None:
+                current["generation_started"] = True
+                session_data["generation_started"] = True
+                save_session(current)
         background_tasks.add_task(process_word_session_full, session_data["session_id"])
 
     return session_data
@@ -250,13 +308,14 @@ async def apply_suggestion(
             session_id=session_id,
             sentence_id=req.sentence_id,
             selected_text=req.selected_text,
-            suggestion_id=req.suggestion_id
+            suggestion_id=req.suggestion_id,
+            expect_revision=req.expect_revision
         )
-        return updated
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"应用修改失败: {str(e)}")
+        raise rethrow_edit_error(e, "应用修改失败")
+    if updated is None:
+        raise HTTPException(status_code=404, detail="会话或句子不存在")
+    return updated
 
 
 @router.post("/session/{session_id}/restore")
@@ -268,12 +327,12 @@ async def restore_sentence(
     session, _ = session_and_user
     session_id = session["session_id"]
     try:
-        updated = restore_sentence_original(session_id, req.sentence_id)
-        return updated
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        updated = restore_sentence_original(session_id, req.sentence_id, expect_revision=req.expect_revision)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"还原失败: {str(e)}")
+        raise rethrow_edit_error(e, "还原失败")
+    if updated is None:
+        raise HTTPException(status_code=404, detail="会话或句子不存在")
+    return updated
 
 
 @router.get("/session/{session_id}/docx")
@@ -375,15 +434,24 @@ async def remove_word_session(
     return {"message": "会话已删除"}
 
 
+class BatchApplyRequest(BaseModel):
+    expect_revision: Optional[int] = None
+
+
 @router.post("/session/{session_id}/apply-all")
-async def batch_apply_all(session_and_user: tuple = Depends(get_user_word_session)):
+async def batch_apply_all(req: Optional[BatchApplyRequest] = None,
+                          session_and_user: tuple = Depends(get_user_word_session)):
     """一键采纳所有具备生成方案的待修改语句（默认采用第一条推荐方案）"""
     session, _ = session_and_user
     session_id = session["session_id"]
     if session.get("status") == "processing":
         raise HTTPException(status_code=400, detail="后台正在全量检索与生成建议，请待完成后再一键采纳")
 
-    result = batch_apply_all_suggestions(session_id)
+    try:
+        result = batch_apply_all_suggestions(
+            session_id, expect_revision=req.expect_revision if req else None)
+    except Exception as e:
+        raise rethrow_edit_error(e, "批量采纳失败")
     if "error" in result:
         raise HTTPException(status_code=404, detail=result["error"])
     return result

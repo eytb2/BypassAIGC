@@ -13,6 +13,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 
 from app.config import settings
 from app.services.ai_service import AIService, remove_thinking_tags
+from app.services.word_locks import InvalidIdentifier, valid_session_id
 
 
 DATA_DIR = os.path.join(
@@ -372,6 +373,16 @@ def parse_docx_to_session(
         "modified_count": 0,
         "user_id": user_id,
         "user_email": user_email,
+        # 版本管理新增字段（均可选，旧会话读取时按默认值处理）
+        "document_id": None,
+        "original_filename": filename,
+        "locked": False,
+        "locked_at": None,
+        "revision": 0,
+        "note": "",
+        "check_rate": None,
+        "aigc_rate": None,
+        "review_marks": [],
         "paragraphs": paragraphs
     }
 
@@ -379,10 +390,24 @@ def parse_docx_to_session(
     return session_data
 
 
+def session_path(session_id: str) -> str:
+    """会话目录的绝对路径。
+
+    会话 id 来自客户端请求并会拼进文件路径：必须是规范的 UUID，
+    且解析后的路径必须仍位于数据目录之内，否则拒绝访问。
+    """
+    valid_session_id(session_id)
+    path = os.path.realpath(os.path.join(DATA_DIR, session_id))
+    root = os.path.realpath(DATA_DIR)
+    if os.path.commonpath([root, path]) != root or path == root:
+        raise InvalidIdentifier("会话标识不合法")
+    return path
+
+
 def save_session(session_data: Dict[str, Any]):
     """持久化会话数据到 json 文件（使用原子写入，杜绝并发读取冲突或界面卡顿）"""
     session_id = session_data["session_id"]
-    session_dir = os.path.join(DATA_DIR, session_id)
+    session_dir = session_path(session_id)
     # 目录只在上传时创建，迟到的写入不能复活已删除会话。
     json_path = os.path.join(session_dir, "session.json")
     tmp_path = os.path.join(session_dir, f"session_{uuid.uuid4().hex[:8]}.tmp")
@@ -401,7 +426,10 @@ def save_session(session_data: Dict[str, Any]):
 
 def get_session(session_id: str) -> Optional[Dict[str, Any]]:
     """获取指定会话数据（具备重试与防并发半读取机制）"""
-    json_path = os.path.join(DATA_DIR, session_id, "session.json")
+    try:
+        json_path = os.path.join(session_path(session_id), "session.json")
+    except InvalidIdentifier:
+        return None
     if not os.path.exists(json_path):
         return None
     last_err = None
@@ -430,6 +458,10 @@ def _read_summary(path, mtime_ns, inode):
 
 
 def session_summary(session_id):
+    try:
+        _ = session_path(session_id)
+    except InvalidIdentifier:
+        return None
     path = os.path.join(DATA_DIR, session_id, "session.json")
     try:
         stat = os.stat(path)
@@ -487,6 +519,10 @@ def list_sessions(
                 "need_mod_count": data.get("need_mod_count", 0),
                 "modified_count": data.get("modified_count", 0),
                 "total_paragraphs": data.get("total_paragraphs", 0),
+                "document_id": data.get("document_id"),
+                "original_filename": data.get("original_filename") or data.get("filename"),
+                "locked": bool(data.get("locked", False)),
+                "pending_link": bool(data.get("pending_link", False)),
                 "user_id": s_user_id,
                 "user_email": email
             })
@@ -507,9 +543,13 @@ def delete_session(session_id: str, user_id: Optional[int] = None, is_admin: boo
         if session.get("user_id") != user_id:
             return False
 
-    session_dir = os.path.join(DATA_DIR, session_id)
+    # 先校验会话 id，再读取内容与权限，最后才删除目录。
+    session_dir = session_path(session_id)
     if os.path.exists(session_dir):
         import shutil
+        from app.services.word_docs_service import remove_registration
+        # 先移出文档登记再删除目录，避免登记里留下指向已删除会话的版本。
+        remove_registration(session, user_id, is_admin)
         shutil.rmtree(session_dir, ignore_errors=True)
         return True
     return False
@@ -528,46 +568,106 @@ def recover_interrupted_sessions():
             if session:
                 session.update(status="failed", error_message="上次处理被中断，已保留已有结果")
                 save_session(session)
+        # 仅做了上传预检、尚未确认关联的会话没有被中断：保持原样，等待用户确认或清理。
 
 
 def merge_suggestions(session_id, results, *, overwrite=False, **updates):
-    # 所有写入在同一事件循环内同步完成。跨 await 的模型调用只交回增量。
-    session = get_session(session_id)
-    if session is None:
-        return None
-    for p in session["paragraphs"]:
-        for sentence in p["sentences"]:
-            result = results.get(sentence["id"])
-            if result and (overwrite or not sentence.get("suggestions")):
-                sentence["suggestions"] = result["suggestions"]
-                if "current_position" in updates:
-                    sentence["generated_position"] = updates["current_position"]
-                sentence["reason"] = result.get("reason") or sentence.get("reason")
-    session.update(updates)
-    save_session(session)
+    # 跨 await 的模型调用只交回增量；读改写在会话锁内完成，不会覆盖用户并发的编辑。
+    from app.services.word_locks import session_lock
+    with session_lock(session_id):
+        session = get_session(session_id)
+        if session is None:
+            return None
+        for p in session["paragraphs"]:
+            for sentence in p["sentences"]:
+                result = results.get(sentence["id"])
+                if result and (overwrite or not sentence.get("suggestions")):
+                    sentence["suggestions"] = result["suggestions"]
+                    if "current_position" in updates:
+                        sentence["generated_position"] = updates["current_position"]
+                    sentence["reason"] = result.get("reason") or sentence.get("reason")
+                    # 已基于最新文字重新生成，清除待重新生成标记。
+                    sentence.pop("regenerate", None)
+        session.update(updates)
+        save_session(session)
     return session
+
+
+def _history_for(session_id: str, sentence_id: str, session=None):
+    """读取某句在本版本内的修改历史（读取失败时按没有历史处理）。
+
+    从其他版本复制出的新草稿自己还没有修改记录，此时参考其父版本中同一句子的历史；
+    这只用于提示模型，不会把父版本的记录写进新草稿的历史。
+    """
+    from app.services.word_edit_service import read_history
+    try:
+        history = read_history(session_id, sentence_id)
+        parent_id = (session or {}).get("forked_from")
+        if not history and parent_id:
+            history = read_history(parent_id, sentence_id)
+        return history
+    except Exception:
+        return []
+
+
+def _parent_note(session):
+    """新草稿自身的备注为空时，参考父版本的备注（仅用于提示模型）。"""
+    parent_id = (session or {}).get("forked_from")
+    if not parent_id or session.get("note"):
+        return ""
+    parent = get_session(parent_id)
+    return (parent or {}).get("note") or ""
+
+
+
+def _sentence_targets(session):
+    """需要生成建议的句子：(段落, 句子, 待处理文字, 上下文, 是否为重新生成)。
+
+    普通会话只处理「尚未采纳且没有建议」的高危句，以原文为对象。
+    从其他版本复制出的草稿带 regenerate 标记：以当前最新文字为对象，已采纳的句子也要处理，
+    这样曾采纳过的句子不会被漏掉。
+    """
+    targets = []
+    for p in session["paragraphs"]:
+        current_paragraph = "".join(
+            s.get("current_text", s.get("original_text", "")) for s in p["sentences"]) or p["original_text"]
+        for s in p["sentences"]:
+            if s.get("regenerate"):
+                targets.append((p, s, s.get("current_text", s["original_text"]), current_paragraph, True))
+            elif s.get("needs_mod") and not s.get("is_applied") and not s.get("suggestions"):
+                targets.append((p, s, s["original_text"], p["original_text"], False))
+    return targets
+
+
+def _pending_count(session) -> int:
+    return sum(1 for p in session["paragraphs"] for s in p["sentences"]
+               if s.get("regenerate") or
+               (s.get("needs_mod") and not s.get("is_applied") and not s.get("suggestions")))
 
 
 async def process_word_session_full(session_id: str):
     session = get_session(session_id)
     if not session:
         return
-    targets = [(p, s) for p in session["paragraphs"] for s in p["sentences"]
-               if s.get("needs_mod") and not s.get("is_applied") and not s.get("suggestions")]
-    total = session.get("need_mod_count", len(targets))
+    targets = _sentence_targets(session)
+    total = max(len(targets), session.get("need_mod_count", 0) or 0)
     pending = {}
     last_save = time.monotonic()
     try:
         if targets:
             ai = AIService(model=settings.POLISH_MODEL, api_key=settings.POLISH_API_KEY,
                            base_url=settings.POLISH_BASE_URL)
-        for idx, (p, sentence) in enumerate(targets, 1):
+        for idx, (p, sentence, source_text, context, is_regeneration) in enumerate(targets, 1):
             if not os.path.isfile(os.path.join(DATA_DIR, session_id, "session.json")):
                 return
             try:
                 pending[sentence["id"]] = await generate_3_suggestions(
-                    sentence["original_text"], p["original_text"], ai,
-                    mode=session.get("processing_mode", "paper_polish_enhance"))
+                    source_text, context, ai,
+                    mode=session.get("processing_mode", "paper_polish_enhance"),
+                    edited_before=is_regeneration and sentence.get("is_applied", False),
+                    revision_notes=bounded_sentence_context(
+                        _history_for(session_id, sentence["id"], session),
+                        session.get("note") or _parent_note(session)))
             except Exception:
                 logging.warning("Word 建议生成失败，将保留原句 %s", sentence["id"])
             # 最多每 8 句或约 10 秒保存一次，首次结果立即可见。
@@ -581,8 +681,7 @@ async def process_word_session_full(session_id: str):
         session = merge_suggestions(session_id, pending, current_position=total) if pending else get_session(session_id)
         if not session:
             return
-        missing = sum(1 for p in session["paragraphs"] for s in p["sentences"]
-                      if s.get("needs_mod") and not s.get("is_applied") and not s.get("suggestions"))
+        missing = _pending_count(session)
         session.update(status="failed" if missing else "completed",
                        error_message=f"{missing} 处未生成建议，已保留原文" if missing else None,
                        current_stage="failed" if missing else "completed",
@@ -595,13 +694,48 @@ async def process_word_session_full(session_id: str):
         merge_suggestions(session_id, pending, status="failed", error_message="处理失败，可重试剩余句子")
 
 
+# 模型请求参考的历史与修改意见上限（控制请求长度，避免随版本增多而膨胀）。
+HISTORY_MAX_ENTRIES = 6
+HISTORY_MAX_CHARS = 240
+NOTE_MAX_CHARS = 200
+METHOD_LABELS = {
+    "adopt": "采纳建议", "manual": "手动修改", "restore": "恢复原文", "batch": "批量采纳",
+    "adopt_old": "采用旧版本文字", "import": "外部导入",
+}
+
+
+def bounded_sentence_context(history, note=None):
+    """把句子的修改历史与用户备注整理成有界的文字，供模型请求参考。
+
+    最多保留最近 HISTORY_MAX_ENTRIES 条（新的在前），每条截断到 HISTORY_MAX_CHARS 字，
+    备注截断到 NOTE_MAX_CHARS 字；没有任何可参考内容时返回空字符串。
+    """
+    parts = []
+    recent = [entry for entry in (history or []) if isinstance(entry, dict)][-HISTORY_MAX_ENTRIES:]
+    for entry in reversed(recent):
+        method = METHOD_LABELS.get(entry.get("method"), entry.get("method") or "修改")
+        before = (entry.get("before") or "").strip()[:HISTORY_MAX_CHARS]
+        after = (entry.get("after") or "").strip()[:HISTORY_MAX_CHARS]
+        parts.append(f"〔{method}〕{before} → {after}")
+    if note and str(note).strip():
+        parts.append(f"〔用户备注〕{str(note).strip()[:NOTE_MAX_CHARS]}")
+    return "\n".join(parts)
+
+
+
 async def generate_3_suggestions(
     original_text: str,
     context: str,
     ai_service: Optional[AIService] = None,
-    mode: str = "paper_polish_enhance"
+    mode: str = "paper_polish_enhance",
+    edited_before: bool = False,
+    revision_notes: str = "",
 ) -> Dict[str, Any]:
-    """调用大模型为目标语句生成 3 条不同策略的高质量学术改写建议（按选择模式定制）"""
+    """调用大模型为目标语句生成 3 条不同策略的高质量改写建议（按选择模式定制）。
+
+    edited_before 表示该句此前已被修改过（当前文字不是最初的原文）；
+    revision_notes 是有界的修改历史与用户备注，供模型参考，避免把已经改好的表达改回去。
+    """
     if ai_service is None:
         try:
             ai_service = AIService(
@@ -616,13 +750,23 @@ async def generate_3_suggestions(
     mode_cfg = MODE_CONFIGS.get(mode, MODE_CONFIGS["paper_polish_enhance"])
     system_prompt = mode_cfg["system_prompt"]
 
+    if edited_before or revision_notes:
+        system_prompt += (
+            "\n【参考说明】：\n"
+            "下面的【待修改语句】是作者当前使用的文字，可能已经修改过，不是最初的原文。"
+            "请以这段文字为基准继续优化，不要把已经改好的表达改回之前的版本。"
+            "【修改参考】记录了此前的修改经过与作者备注，仅作参考。"
+        )
+
+    revision_block = f"\n\n【修改参考】：\n{revision_notes}" if revision_notes else ""
+
     user_content = f"""【处理模式】：{mode_cfg['name']}（{mode_cfg['desc']}）
 
 【待修改语句】：
 {original_text}
 
 【周围上下文】：
-{context}"""
+{context}{revision_block}"""
 
     if ai_service is not None:
         try:
@@ -666,78 +810,33 @@ def apply_sentence_suggestion(
     sentence_id: str,
     selected_text: Optional[str] = None,
     suggestion_id: Optional[int] = None,
-    new_text: Optional[str] = None
+    new_text: Optional[str] = None,
+    expect_revision: Optional[int] = None
 ) -> Optional[Dict[str, Any]]:
     """采纳用户选择的建议或自定义改写，更新句子状态并保存会话"""
     chosen_text = selected_text if selected_text is not None else new_text
     if chosen_text is None:
         raise ValueError("selected_text 或 new_text 必须至少提供一个")
-    session = get_session(session_id)
-    if not session:
+    from app.services.word_edit_service import set_sentence_text
+    method = "adopt" if suggestion_id is not None else "manual"
+    try:
+        updated = set_sentence_text(session_id, sentence_id, chosen_text, method,
+                                    suggestion_id=suggestion_id, expect_revision=expect_revision)
+    except LookupError:
         return None
-
-    target_sentence = None
-    target_paragraph = None
-
-    for p in session["paragraphs"]:
-        for s in p["sentences"]:
-            if s["id"] == sentence_id:
-                target_sentence = s
-                target_paragraph = p
-                break
-        if target_sentence:
-            break
-
-    if not target_sentence:
+    if updated is None:
         return None
-
-    target_sentence["current_text"] = chosen_text
-    target_sentence["is_applied"] = True
-    target_sentence["selected_suggestion_id"] = suggestion_id
-
-    # 重新统计已修改数量
-    mod_count = 0
-    for p in session["paragraphs"]:
-        for s in p["sentences"]:
-            if s.get("is_applied", False):
-                mod_count += 1
-    session["modified_count"] = mod_count
-
-    save_session(session)
-    return session
+    return updated
 
 
-def restore_sentence_original(session_id: str, sentence_id: str) -> Optional[Dict[str, Any]]:
+def restore_sentence_original(session_id: str, sentence_id: str, expect_revision: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """将指定句子还原为原始文本"""
-    session = get_session(session_id)
-    if not session:
+    from app.services.word_edit_service import set_sentence_text
+    try:
+        return set_sentence_text(session_id, sentence_id, None, "restore",
+                                  to_original=True, expect_revision=expect_revision)
+    except LookupError:
         return None
-
-    target_sentence = None
-    for p in session["paragraphs"]:
-        for s in p["sentences"]:
-            if s["id"] == sentence_id:
-                target_sentence = s
-                break
-        if target_sentence:
-            break
-
-    if not target_sentence:
-        return None
-
-    target_sentence["current_text"] = target_sentence["original_text"]
-    target_sentence["is_applied"] = False
-    target_sentence["selected_suggestion_id"] = None
-
-    mod_count = 0
-    for p in session["paragraphs"]:
-        for s in p["sentences"]:
-            if s.get("is_applied", False):
-                mod_count += 1
-    session["modified_count"] = mod_count
-
-    save_session(session)
-    return session
 
 
 def export_modified_docx(session_id: str) -> io.BytesIO:
@@ -776,35 +875,39 @@ def export_modified_docx(session_id: str) -> io.BytesIO:
     return output_stream
 
 
-def batch_apply_all_suggestions(session_id: str) -> Dict[str, Any]:
-    """一键采纳所有具备建议方案的待优化语句（默认采用第 1 条推荐方案）"""
-    session = get_session(session_id)
-    if not session:
+def batch_apply_all_suggestions(session_id: str, expect_revision: Optional[int] = None) -> Dict[str, Any]:
+    """一键采纳所有具备建议方案的待优化语句（默认采用第 1 条推荐方案）
+
+    整批在同一个会话锁内完成，每句记录一条历史并带上同一批次号。
+    """
+    import uuid
+    from app.services.word_edit_service import edit_session, record_history
+    counts = {"applied": 0, "skipped": 0}
+    batch_id = uuid.uuid4().hex[:12]
+
+    def mutate(session: Dict[str, Any]) -> None:
+        for p in session.get("paragraphs", []):
+            for s in p.get("sentences", []):
+                if s.get("needs_mod") and not s.get("is_applied"):
+                    suggestions = s.get("suggestions", [])
+                    if suggestions:
+                        chosen = suggestions[0]
+                        before = s["current_text"]
+                        s["current_text"] = chosen["text"]
+                        s["is_applied"] = True
+                        s["selected_suggestion_id"] = chosen.get("id", 1)
+                        counts["applied"] += 1
+                        record_history(session_id, s["id"], before, chosen["text"], "batch",
+                                       {"batch_id": batch_id, "suggestion_id": chosen.get("id", 1)})
+                    else:
+                        counts["skipped"] += 1
+
+    updated = edit_session(session_id, mutate, expect_revision=expect_revision)
+    if updated is None:
         return {"error": "会话不存在"}
-
-    applied_count = 0
-    skipped_count = 0
-    modified_count = session.get("modified_count", 0)
-
-    for p in session.get("paragraphs", []):
-        for s in p.get("sentences", []):
-            if s.get("needs_mod") and not s.get("is_applied"):
-                suggestions = s.get("suggestions", [])
-                if suggestions and len(suggestions) > 0:
-                    chosen = suggestions[0]
-                    s["current_text"] = chosen["text"]
-                    s["is_applied"] = True
-                    s["selected_suggestion_id"] = chosen.get("id", 1)
-                    modified_count += 1
-                    applied_count += 1
-                else:
-                    skipped_count += 1
-
-    session["modified_count"] = modified_count
-    save_session(session)
     return {
-        "session": session,
-        "applied_count": applied_count,
-        "skipped_count": skipped_count
+        "session": updated,
+        "applied_count": counts["applied"],
+        "skipped_count": counts["skipped"]
     }
 

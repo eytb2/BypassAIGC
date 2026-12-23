@@ -270,10 +270,14 @@ export const wordFormatterAPI = {
 
 // ============ Word Optimization API ============
 export const wordOptAPI = {
-  uploadDocx: (file, processingMode = 'paper_polish_enhance', cardKey = null) => {
+  // options.precheck=true：只解析并在本人范围内做上传预检，不调用模型，由用户确认后再关联
+  uploadDocx: (file, processingMode = 'paper_polish_enhance', cardKey = null, options = {}) => {
     const formData = new FormData();
     formData.append('file', file);
     formData.append('processing_mode', processingMode);
+    if (options.precheck) {
+      formData.append('precheck', '1');
+    }
     const effectiveKey = cardKey || localStorage.getItem('cardKey');
     if (effectiveKey) {
       formData.append('card_key_f', effectiveKey);
@@ -292,25 +296,83 @@ export const wordOptAPI = {
   getSessionProgress: (sessionId, since) => api.get(`/word-opt/session/${sessionId}/progress`, { params: { since } }),
   generateSuggestion: (sessionId, sentenceId, force = false) =>
     api.post(`/word-opt/session/${sessionId}/generate-suggestion`, { sentence_id: sentenceId, force }, { timeout: 60000 }),
-  applySuggestion: (sessionId, sentenceId, selectedText, suggestionId) =>
+  // expectRevision：页面最后读到的修订号；版本已被其他操作更新时后端返回 409，避免覆盖
+  applySuggestion: (sessionId, sentenceId, selectedText, suggestionId, expectRevision = null) =>
     api.post(`/word-opt/session/${sessionId}/apply`, {
       sentence_id: sentenceId,
       selected_text: selectedText,
       suggestion_id: suggestionId,
+      expect_revision: expectRevision,
     }),
-  restoreSentence: (sessionId, sentenceId) =>
-    api.post(`/word-opt/session/${sessionId}/restore`, { sentence_id: sentenceId }),
+  restoreSentence: (sessionId, sentenceId, expectRevision = null) =>
+    api.post(`/word-opt/session/${sessionId}/restore`, {
+      sentence_id: sentenceId,
+      expect_revision: expectRevision,
+    }),
   exportDocxUrl: (sessionId) => {
     const cardKey = localStorage.getItem('cardKey');
     const params = cardKey ? `?card_key=${encodeURIComponent(cardKey)}` : '';
     return `/api/word-opt/session/${sessionId}/export${params}`;
   },
   getDocxBlob: (sessionId) => api.get(`/word-opt/session/${sessionId}/docx`, { responseType: 'arraybuffer' }),
-  batchApplyAll: (sessionId) => api.post(`/word-opt/session/${sessionId}/apply-all`),
+  batchApplyAll: (sessionId, expectRevision = null) =>
+    api.post(`/word-opt/session/${sessionId}/apply-all`,
+      { expect_revision: expectRevision }),
   listSessions: (email = null) => api.get('/word-opt/sessions', {
     params: email ? { email } : {},
   }),
   deleteSession: (sessionId) => api.delete(`/word-opt/session/${sessionId}`),
+};
+
+// ============ Word 文档工作台与内部版本 API ============
+// 文档按用户下的稳定 document_id 归类，每个版本是一个独立的 Word 会话。
+export const wordDocsAPI = {
+  // 工作台：按文档归类展示的版本列表
+  listDocuments: () => api.get('/word-docs/documents', { timeout: 30000 }),
+  renameDocument: (documentId, name) =>
+    api.patch(`/word-docs/documents/${documentId}`, { name }),
+
+  // 上传确认关联：不传 documentId 表示作为新的独立文档；确认后才开始生成建议
+  confirmLink: (sessionId, documentId = null, parentSessionId = null) =>
+    api.post(`/word-docs/session/${sessionId}/link`,
+      { document_id: documentId, parent_session_id: parentSessionId }),
+  // 取消上传或改为打开已有版本时，删除这次上传产生的临时会话
+  discardPrecheck: (sessionId) => api.post('/word-docs/precheck/discard', { session_id: sessionId }),
+
+  // 手动关联到另一文档 / 解除关联
+  moveSession: (sessionId, documentId, parentSessionId = null) =>
+    api.post(`/word-docs/session/${sessionId}/move`,
+      { document_id: documentId, parent_session_id: parentSessionId }),
+  unlinkSession: (sessionId) => api.post(`/word-docs/session/${sessionId}/unlink`),
+
+  // 版本信息：定稿锁定、查重率 / AIGC 率 / 备注 / 复查标记
+  setLocked: (sessionId, locked, expectRevision = null) =>
+    api.post(`/word-docs/session/${sessionId}/lock`, { locked, expect_revision: expectRevision }),
+  updateMeta: (sessionId, meta, expectRevision = null) =>
+    api.post(`/word-docs/session/${sessionId}/meta`, { ...meta, expect_revision: expectRevision }),
+
+  // 从任意版本复制当前全文为新草稿；范围只决定重新生成哪些句子
+  forkSession: (sessionId, scope, sentenceIds = null, label = null) =>
+    api.post(`/word-docs/session/${sessionId}/fork`,
+      { scope, sentence_ids: sentenceIds, label }, { timeout: 60000 }),
+
+  // 逐句历史（scope=all 时包含同一文档其他版本中相同句子的历史）
+  sentenceHistory: (sessionId, sentenceId, scope = 'all') =>
+    api.get(`/word-docs/session/${sessionId}/history`, { params: { sentence_id: sentenceId, scope } }),
+  // 采用历史记录中的某段旧文字
+  adoptOldSentence: (sessionId, sentenceId, text, expectRevision = null) =>
+    api.post(`/word-docs/session/${sessionId}/sentence/adopt-old`,
+      { sentence_id: sentenceId, text, expect_revision: expectRevision }),
+
+  // 任意两个版本的逐句对比（增删改）
+  compareVersions: (sessionId, otherSessionId) =>
+    api.get(`/word-docs/session/${sessionId}/compare`, { params: { other: otherSessionId }, timeout: 30000 }),
+
+  // 外部导入：外部文档先通过预检上传得到临时会话，再登记为同一文档下的新版本
+  importDocument: (sourceSessionId, uploadSessionId, note = null) =>
+    api.post('/word-docs/import',
+      { source_session_id: sourceSessionId, upload_session_id: uploadSessionId, note }, { timeout: 60000 }),
+  listImports: (sessionId) => api.get(`/word-docs/session/${sessionId}/imports`),
 };
 
 // 认证与卡密发放 API

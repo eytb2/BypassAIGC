@@ -7,7 +7,10 @@ import {
   Upload, FileUp, Loader2, Sparkles, ChevronRight, X,
   Mail, Shield
 } from 'lucide-react';
-import { optimizationAPI, wordOptAPI, authAPI } from '../api';
+import { optimizationAPI, wordOptAPI, wordDocsAPI, authAPI } from '../api';
+import UploadConfirmDialog from '../components/word/UploadConfirmDialog';
+import WordDocumentHistory from '../components/word/WordDocumentHistory';
+import VersionCompareDialog from '../components/word/VersionCompareDialog';
 
 // 各模式原理与详细配置
 const MODES_CONFIG = [
@@ -259,6 +262,11 @@ const WorkspacePage = () => {
   const [isLoadingSessions, setIsLoadingSessions] = useState(false);
   const [isLoadingWordSessions, setIsLoadingWordSessions] = useState(false);
   const [isUploadingWord, setIsUploadingWord] = useState(false);
+  const [precheck, setPrecheck] = useState(null);      // 等待用户确认的上传 { sessionId, filename, result }
+  const [linking, setLinking] = useState(false);        // 正在确认关联
+  const [wordHistoryView, setWordHistoryView] = useState('documents'); // documents: 按文档；sessions: 按会话
+  const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
+  const [compareFor, setCompareFor] = useState(null);   // 发起对比的文档与版本 { doc, sessionId }
   const [showPrincipleModal, setShowPrincipleModal] = useState(null); // null | 'overview' | 'paper_polish' | 'paper_enhance' | 'paper_polish_enhance' | 'emotion_polish'
   const navigate = useNavigate();
 
@@ -332,17 +340,59 @@ const WorkspacePage = () => {
 
     try {
       setIsUploadingWord(true);
-      toast.loading('正在上传并加载 Word 在线文档...', { id: 'word-upload' });
-      const res = await wordOptAPI.uploadDocx(file, processingMode);
-      setActiveWordSession(res.data.session_id);
-      toast.success('上传成功，正在进入在线文档...', { id: 'word-upload' });
-      // 核心修复过度问题：上传成功后立即平滑跳转进入在线文档页面，避免在工作台界面假死或卡住
-      navigate(`/word-session/${res.data.session_id}`);
+      toast.loading('正在解析 Word 文档并比较已有版本...', { id: 'word-upload' });
+      // 预检上传：只解析并在本人范围内与已有版本比较，不调用模型，也不登记文档。
+      const res = await wordOptAPI.uploadDocx(file, processingMode, null, { precheck: true });
+      toast.dismiss('word-upload');
+      if (res.data?.precheck) {
+        setPrecheck({ sessionId: res.data.session_id, filename: res.data.filename, result: res.data.precheck });
+      } else {
+        // 旧版后端不支持预检：保持原有流程。
+        setActiveWordSession(res.data.session_id);
+        navigate(`/word-session/${res.data.session_id}`);
+      }
     } catch (err) {
       console.error('Word 上传解析失败:', err);
       toast.error(err.response?.data?.detail || 'Word 文档解析失败', { id: 'word-upload' });
     } finally {
       setIsUploadingWord(false);
+    }
+  };
+
+  // 取消上传：删除这次预检产生的临时会话。
+  const handleCancelPrecheck = async () => {
+    const { sessionId } = precheck || {};
+    setPrecheck(null);
+    if (!sessionId) return;
+    try {
+      await wordDocsAPI.discardPrecheck(sessionId);
+    } catch (err) {
+      console.error('清理临时上传失败:', err);
+    }
+  };
+
+  // 用户确认后：关联到已有文档或保存为独立文档；只有此时才开始生成建议。
+  const handleConfirmPrecheck = async ({ documentId, parentSessionId, openExisting, sessionId: existingSessionId }) => {
+    const { sessionId } = precheck;
+    try {
+      setLinking(true);
+      if (openExisting) {
+        // 内容完全相同：直接打开已有版本，并清理这次上传。
+        await wordDocsAPI.discardPrecheck(sessionId).catch(() => {});
+        setPrecheck(null);
+        navigate(`/word-session/${existingSessionId}`);
+        return;
+      }
+      toast.loading('正在保存并开始生成建议...', { id: 'word-link' });
+      await wordDocsAPI.confirmLink(sessionId, documentId, parentSessionId);
+      setPrecheck(null);
+      toast.success('已保存，正在进入在线文档...', { id: 'word-link' });
+      navigate(`/word-session/${sessionId}`);
+    } catch (err) {
+      console.error('确认关联失败:', err);
+      toast.error(err.response?.data?.detail || '保存失败，请重试', { id: 'word-link' });
+    } finally {
+      setLinking(false);
     }
   };
 
@@ -1051,30 +1101,60 @@ const WorkspacePage = () => {
 
               <div className="flex-1 overflow-y-auto p-3 space-y-3 custom-scrollbar h-full">
                 {taskTab === 'word' ? (
-                  isLoadingWordSessions ? (
-                    <div className="flex items-center justify-center py-12">
-                      <div className="w-6 h-6 border-2 border-ios-gray/30 border-t-ios-gray rounded-full animate-spin" />
-                    </div>
-                  ) : displayedWordSessions.length === 0 ? (
-                    <div className="text-center py-12 space-y-2">
-                      <div className="w-12 h-12 bg-blue-50 rounded-full flex items-center justify-center mx-auto text-ios-blue">
-                        <FileText className="w-6 h-6" />
+                  <>
+                    {/* 管理员保留原有的全量会话视图（可按邮箱筛选）；普通用户按文档查看。 */}
+                    {isAdmin && (
+                      <div className="mb-2 flex items-center justify-between gap-2 px-1 text-[12px]">
+                        <span className="text-gray-500">查看方式</span>
+                        <div className="flex rounded-lg bg-gray-100 p-0.5 font-medium">
+                          <button type="button" onClick={() => setWordHistoryView('documents')}
+                            className={`rounded-md px-2 py-0.5 transition-all ${wordHistoryView === 'documents' ? 'bg-white text-black shadow-xs font-semibold' : 'text-gray-500'}`}>
+                            按文档
+                          </button>
+                          <button type="button" onClick={() => setWordHistoryView('sessions')}
+                            className={`rounded-md px-2 py-0.5 transition-all ${wordHistoryView === 'sessions' ? 'bg-white text-ios-blue shadow-xs font-semibold' : 'text-gray-500'}`}>
+                            按上传记录
+                          </button>
+                        </div>
                       </div>
-                      <p className="text-ios-gray text-sm">
-                        {selectedEmailFilter !== 'all' ? `该邮箱暂无 Word 降重文档` : `暂无 Word 去AIGC & 降重文档`}
-                      </p>
-                    </div>
-                  ) : (
-                    displayedWordSessions.map((session) => (
-                      <WordSessionItem
-                        key={session.session_id}
-                        session={session}
-                        isAdmin={isAdmin}
-                        onView={handleViewWordSession}
-                        onDelete={handleDeleteWordSession}
+                    )}
+                    {wordHistoryView === 'documents' ? (
+                      <WordDocumentHistory
+                        key={historyRefreshKey}
+                        active
+                        processingIds={wordSessions.filter((s) => s.status === 'processing').map((s) => s.session_id)}
+                        onOpen={handleViewWordSession}
+                        onChanged={() => { loadWordSessions(); setHistoryRefreshKey((value) => value + 1); }}
+                        onCompare={(doc, sessionId) => setCompareFor({ doc, sessionId })}
+                        onFork={(sessionId) => navigate(`/word-session/${sessionId}?select=fork`)}
                       />
-                    ))
-                  )
+                    ) : (
+                      isLoadingWordSessions ? (
+                        <div className="flex items-center justify-center py-12">
+                          <div className="w-6 h-6 border-2 border-ios-gray/30 border-t-ios-gray rounded-full animate-spin" />
+                        </div>
+                      ) : displayedWordSessions.length === 0 ? (
+                        <div className="text-center py-12 space-y-2">
+                          <div className="w-12 h-12 bg-blue-50 rounded-full flex items-center justify-center mx-auto text-ios-blue">
+                            <FileText className="w-6 h-6" />
+                          </div>
+                          <p className="text-ios-gray text-sm">
+                            {selectedEmailFilter !== 'all' ? `该邮箱暂无 Word 降重文档` : `暂无 Word 去AIGC & 降重文档`}
+                          </p>
+                        </div>
+                      ) : (
+                        displayedWordSessions.map((session) => (
+                          <WordSessionItem
+                            key={session.session_id}
+                            session={session}
+                            isAdmin={isAdmin}
+                            onView={handleViewWordSession}
+                            onDelete={handleDeleteWordSession}
+                          />
+                        ))
+                      )
+                    )}
+                  </>
                 ) : (
                   isLoadingSessions ? (
                     <div className="flex items-center justify-center py-12">
@@ -1108,6 +1188,26 @@ const WorkspacePage = () => {
           </div>
         </div>
       </div>
+
+      {/* 上传确认：预检只提供建议，是否关联由用户决定 */}
+      {precheck && (
+        <UploadConfirmDialog
+          precheck={precheck.result}
+          filename={precheck.filename}
+          busy={linking}
+          onConfirm={handleConfirmPrecheck}
+          onCancel={handleCancelPrecheck}
+        />
+      )}
+
+      {/* 版本对比：选择与哪个版本比较 */}
+      {compareFor && (
+        <VersionCompareDialog
+          document={compareFor.doc}
+          sessionId={compareFor.sessionId}
+          onClose={() => setCompareFor(null)}
+        />
+      )}
 
       {/* 技术原理解析与模式指南弹窗 */}
       {showPrincipleModal && (

@@ -1,0 +1,523 @@
+"""Word 文档工作台：按用户归集的稳定 document_id、版本父子关系与上传预检。
+
+存储约定（均为新增文件，不改动旧会话格式）：
+- word_sessions/<session_id>/session.json            旧格式会话（新增字段均为可选）
+- word_sessions/<session_id>/fingerprint.json         正文指纹（懒生成）
+- word_documents/<user_id>/<document_id>.json          文档登记：名称、版本列表、导入历史
+"""
+
+import json
+import os
+import re
+import threading
+import uuid
+from datetime import datetime
+from typing import Dict, List, Optional
+
+from app.services import word_fingerprint as fp
+from app.services.word_locks import InvalidIdentifier, document_lock, lock_for, valid_document_id
+
+DOCS_ROOT = os.path.join(os.environ.get("DATA_DIR") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "data"),
+    "word_documents")
+INDEX_NAME = "index.json"
+NAME_MAX_LEN = 120
+# 相似度分级阈值
+THRESHOLD_STRONG = 0.90
+THRESHOLD_HINT = 0.70
+MAX_CANDIDATES = 5
+
+
+def _user_dir(user_id: int) -> str:
+    return os.path.join(DOCS_ROOT, str(int(user_id)))
+
+
+def _atomic_write_json(path: str, data) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = path + "." + uuid.uuid4().hex[:8] + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp_path, path)
+
+
+def _read_json(path: str) -> Optional[Dict]:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def new_document_id() -> str:
+    return uuid.uuid4().hex
+
+
+def valid_name(name) -> Optional[str]:
+    cleaned = (name or "").strip()
+    if not cleaned or len(cleaned) > NAME_MAX_LEN:
+        return None
+    if re.search(r"[\\/\x00-\x1f]", cleaned):
+        return None
+    return cleaned
+
+
+def _doc_path(user_id: int, document_id: str) -> str:
+    # 文档 id 来自客户端请求：只接受规范格式，并确保路径不超出该用户自己的登记目录。
+    valid_document_id(document_id)
+    base = os.path.realpath(_user_dir(user_id))
+    path = os.path.realpath(os.path.join(base, document_id + ".json"))
+    if os.path.commonpath([base, path]) != base:
+        raise InvalidIdentifier("文档标识不合法")
+    return path
+    # 路径已在上方校验并返回。
+
+
+def _write_doc(user_id: int, document_id: str, doc: Dict) -> None:
+    doc["updated_at"] = datetime.utcnow().isoformat()
+    _atomic_write_json(_doc_path(user_id, document_id), doc)
+
+
+def _read_doc(user_id: int, document_id: str) -> Optional[Dict]:
+    # 只读操作：文档 id 不合法时按「文档不存在」处理，不向调用方抛出异常。
+    try:
+        path = _doc_path(user_id, document_id)
+    except InvalidIdentifier:
+        return None
+    doc = _read_json(path)
+    if not doc:
+        return None
+    doc.setdefault("versions", [])
+    doc.setdefault("imports", [])
+    return doc
+
+
+def registry_guard(user_id: int, *document_ids: Optional[str]):
+    """文档登记的统一加锁入口。
+
+    - 新建文档或跨文档移动版本时取「用户登记锁」，保证查重与新建、移动整体原子化；
+    - 只操作单个已知文档时取该文档锁；
+    返回上下文管理器。调用方在其内部再按需取会话锁（顺序固定为登记锁 → 会话锁）。
+    """
+    from contextlib import ExitStack
+    from app.services.word_locks import document_lock
+    ids = sorted({d for d in document_ids if d})
+    stack = ExitStack()
+    if len(ids) <= 1:
+        # 只涉及一个文档（或尚未归属文档）：用该文档锁；没有文档时用用户锁串行化新建。
+        stack.enter_context(document_lock(ids[0] if ids else "user:" + str(int(user_id))))
+    else:
+        # 跨文档移动：同时持有两把文档锁，按 id 排序避免死锁。
+        for document_id in ids:
+            stack.enter_context(document_lock(document_id))
+    return stack
+
+
+def _register(session: Dict, user_id: int, document_id: Optional[str] = None,
+              parent_session_id: Optional[str] = None, kind: str = "upload",
+              label: Optional[str] = None, source_name: Optional[str] = None) -> Dict:
+    """把会话登记进用户的文档（调用方需持有 session 对应的 document 锁）。"""
+    document_id = document_id or session.get("document_id") or new_document_id()
+    session["document_id"] = document_id
+    session.setdefault("original_filename", session.get("filename"))
+    doc = _read_doc(user_id, document_id)
+    is_new = doc is None
+    if doc is None:
+        doc = {
+            "document_id": document_id,
+            "user_id": user_id,
+            "name": session.get("original_filename") or session.get("filename") or "未命名文档",
+            "created_at": datetime.utcnow().isoformat(),
+            "updated_at": None,
+            "versions": [],
+            "imports": [],
+        }
+    versions = doc["versions"]
+    versions.sort(key=lambda v: v.get("order", 0))
+    if not any(v["session_id"] == session["session_id"] for v in versions):
+        # 新版本追加到末尾；指定父版本时插到父版本之后，其后版本顺序顺延。
+        position = len(versions)
+        if parent_session_id:
+            for idx, v in enumerate(versions):
+                if v["session_id"] == parent_session_id:
+                    position = idx + 1
+                    break
+        versions.insert(position, {
+            "session_id": session["session_id"],
+            "parent_session_id": parent_session_id,
+            "kind": kind,
+            "label": label,
+            "source_name": source_name,
+            "created_at": session.get("created_at") or datetime.utcnow().isoformat(),
+        })
+        for idx, v in enumerate(versions):
+            v["order"] = idx
+    if not doc.get("name"):
+        doc["name"] = session.get("original_filename") or session.get("filename") or "未命名文档"
+    _write_doc(user_id, document_id, doc)
+    return doc
+
+
+def get_document(user_id: int, document_id: str) -> Optional[Dict]:
+    """读取文档登记（无写操作，不加锁）。"""
+    return _read_doc(user_id, document_id)
+
+
+def session_meta(session_id: str) -> Optional[Dict]:
+    """会话的展示用元数据（不含正文）。"""
+    from app.services.word_opt_service import session_summary
+    summary = session_summary(session_id)
+    if not summary:
+        return None
+    return {
+        "session_id": session_id,
+        "document_id": summary.get("document_id"),
+        "revision": summary.get("revision", 0),
+        "original_filename": summary.get("original_filename") or summary.get("filename"),
+        "filename": summary.get("filename"),
+        "status": summary.get("status"),
+        "progress": summary.get("progress"),
+        "need_mod_count": summary.get("need_mod_count", 0),
+        "modified_count": summary.get("modified_count", 0),
+        "created_at": summary.get("created_at"),
+        "processing_mode": summary.get("processing_mode"),
+        "locked": bool(summary.get("locked", False)),
+        "note": summary.get("note"),
+        "check_rate": summary.get("check_rate"),
+        "aigc_rate": summary.get("aigc_rate"),
+        "review_marks": summary.get("review_marks", []),
+    }
+
+
+def _fingerprint_of(session_id: str) -> Optional[Dict]:
+    """读取会话指纹，没有或已过期时根据当前正文重新生成并落盘。
+
+    已改正文会随采纳/手改/恢复而变化，因此以「已改正文哈希」校验缓存是否仍然有效。
+    """
+    from app.services.word_opt_service import DATA_DIR, get_session
+    from app.services.word_opt_service import session_path
+    try:
+        session_dir = session_path(session_id)
+    except InvalidIdentifier:
+        return None
+    session = get_session(session_id)
+    if not session:
+        return None
+    current = "".join(
+        "".join(s.get("current_text", s.get("original_text", "")) for s in p.get("sentences", []))
+        for p in session["paragraphs"])
+    cached = fp.load_fingerprint(session_dir)
+    if cached and cached.get("norm_cur") == fp.text_digest(current):
+        return cached
+    sha256 = None
+    try:
+        sha256 = fp.file_sha256(os.path.join(session_dir, "original.docx"))
+    except OSError:
+        sha256 = None
+    fingerprint = fp.build_fingerprint(
+        session.get("original_filename") or session.get("filename"), session["paragraphs"], sha256)
+    fp.save_fingerprint(session_dir, fingerprint)
+    return fingerprint
+
+
+def _owned_sessions(user_id: int) -> List[Dict]:
+    """该用户的全部会话摘要（含尚未归入文档的旧会话）。"""
+    from app.services.word_opt_service import list_sessions
+    return list_sessions(user_id=user_id, is_admin=False)
+
+
+def _adopt_legacy(user_id: int) -> None:
+    """把该用户尚未归入文档的旧会话登记进文档。
+
+    仅新增登记文件并给会话补 document_id 字段，不改动正文、建议等其他数据；
+    相同原件哈希的旧会话归并为同一文档的多个版本。
+    """
+    from app.services.word_opt_service import get_session, save_session
+    from app.services.word_locks import session_lock
+    # 仅归集没有 document_id 且不属于「等待用户确认关联」的会话。
+    pending = [s for s in _owned_sessions(user_id)
+               if not s.get("document_id") and not s.get("pending_link")]
+    by_sha: Dict[str, str] = {}
+    # 可重入锁：由 list_documents 调用时已持有，独立调用时在此获取。
+    with registry_guard(user_id):
+        for summary in sorted(pending, key=lambda s: s.get("created_at") or ""):
+            sid = summary["session_id"]
+            with session_lock(sid):
+                session = get_session(sid)
+                if not session or session.get("document_id"):
+                    continue
+                fingerprint = _fingerprint_of(sid) or {}
+                document_id = by_sha.get(fingerprint.get("sha256") or "")
+                _register(session, user_id, document_id=document_id)
+                if fingerprint.get("sha256"):
+                    by_sha.setdefault(fingerprint["sha256"], session["document_id"])
+                save_session(session)
+
+
+def list_documents(user_id: int) -> List[Dict]:
+    """工作台列表：每个文档一条，展开可见各版本。"""
+    with registry_guard(user_id):
+        _adopt_legacy(user_id)
+        result = []
+        try:
+            files = sorted(os.listdir(_user_dir(user_id)))
+        except OSError:
+            return result
+        for fname in files:
+            if not fname.endswith(".json"):
+                continue
+            doc = _read_doc(user_id, fname[:-5])
+            if not doc:
+                continue
+            versions = []
+            for version in sorted(doc["versions"], key=lambda v: v.get("order", 0)):
+                meta = session_meta(version["session_id"])
+                if meta is None:
+                    continue
+                meta["parent_session_id"] = version.get("parent_session_id")
+                meta["kind"] = version.get("kind", "upload")
+                meta["label"] = version.get("label")
+                versions.append(meta)
+            if not versions:
+                continue
+            result.append({
+                "document_id": doc["document_id"],
+                "name": doc.get("name"),
+                "created_at": doc.get("created_at"),
+                "updated_at": doc.get("updated_at"),
+                "versions": versions,
+                "imports": doc.get("imports", []),
+            })
+    result.sort(key=lambda d: d.get("updated_at") or "", reverse=True)
+    return result
+
+
+def rename_document(user_id: int, document_id: str, name: str) -> Dict:
+    """重命名文档（仅改登记名称，保留各版本上传原名）。"""
+    clean = valid_name(name)
+    if not clean:
+        raise ValueError("文档名称不能为空、不能超过 120 字且不能包含斜杠或控制字符")
+    with document_lock(document_id):
+        doc = _read_doc(user_id, document_id)
+        if not doc:
+            raise LookupError("文档不存在")
+        doc["name"] = clean
+        _write_doc(user_id, document_id, doc)
+    return doc
+
+
+def _remove_from_doc(doc: Dict, session_id: str) -> None:
+    doc["versions"] = [v for v in doc["versions"] if v["session_id"] != session_id]
+    for idx, v in enumerate(doc["versions"]):
+        v["order"] = idx
+        if v.get("parent_session_id") == session_id:
+            v["parent_session_id"] = None
+
+
+def _unlink(session: Dict, user_id: int) -> None:
+    """把会话从其文档移出（调用方持有源文档锁）。"""
+    from app.services.word_opt_service import save_session
+    old_document_id = session.get("document_id")
+    if old_document_id:
+        doc = _read_doc(user_id, old_document_id)
+        if doc:
+            _remove_from_doc(doc, session["session_id"])
+            if doc["versions"]:
+                _write_doc(user_id, old_document_id, doc)
+            else:
+                try:
+                    os.remove(_doc_path(user_id, old_document_id))
+                except OSError:
+                    pass
+    session.pop("document_id", None)
+    save_session(session)
+
+
+def link_session(user_id: int, session_id: str, document_id: str,
+                 parent_session_id: Optional[str] = None) -> Dict:
+    """把会话移动到目标文档（从原文档移出，成为目标文档的新版本）。
+
+    被移动的会话与目标文档必须属于同一位所有者，因此不会把不同用户的文档串联起来。
+    源文档与目标文档的锁按 id 排序后依次获取，避免两个相反方向的移动互相死锁。
+    """
+    from app.services.word_opt_service import get_session, save_session
+    from app.services.word_locks import session_lock
+    source = get_session(session_id)
+    if not source:
+        raise LookupError("会话不存在")
+    owner_id = _owner_id(source)
+    if owner_id != int(user_id):
+        raise LookupError("目标文档不存在")
+    with registry_guard(user_id, document_id, source.get("document_id")):
+        with session_lock(session_id):
+            session = get_session(session_id)
+            if not session:
+                raise LookupError("会话不存在")
+            target = _read_doc(user_id, document_id)
+            if not target:
+                raise LookupError("目标文档不存在")
+            if parent_session_id and not any(
+                    v["session_id"] == parent_session_id for v in target["versions"]):
+                raise ValueError("父版本不属于目标文档")
+            if session.get("document_id") != document_id:
+                _unlink(session, user_id)
+                _register(session, user_id, document_id=document_id,
+                          parent_session_id=parent_session_id, kind="linked")
+            else:
+                version = next((v for v in target["versions"]
+                                if v["session_id"] == session_id), None)
+                if version is not None:
+                    version["parent_session_id"] = parent_session_id
+                _write_doc(user_id, document_id, target)
+            save_session(session)
+    return _read_doc(user_id, document_id)
+
+
+def owns_document(user_id: int, session_id: str) -> bool:
+    """会话是否属于该用户（用于阻止管理员把别人的会话移入自己的文档）。"""
+    from app.services.word_opt_service import get_session
+    session = get_session(session_id)
+    return bool(session) and _owner_id(session) == int(user_id)
+
+def unlink_session(user_id: int, session_id: str) -> Dict:
+    """解除会话的关联：从文档移出后成为其所有者名下的独立文档。"""
+    from app.services.word_opt_service import get_session, save_session
+    from app.services.word_locks import document_lock, session_lock
+    source = get_session(session_id)
+    if not source:
+        raise LookupError("会话不存在")
+    source_document_id = source.get("document_id")
+    if not source_document_id:
+        raise ValueError("该版本尚未关联任何文档")
+    # 解除后会成为独立的新文档，因此同时持有源文档锁与所有者的登记锁（顺序固定）。
+    with document_lock(source_document_id):
+        with registry_guard(user_id):
+            with session_lock(session_id):
+                session = get_session(session_id)
+                if not session:
+                    raise LookupError("会话不存在")
+                _unlink(session, user_id)
+                _register(session, user_id, document_id=None, kind="unlinked")
+                save_session(session)
+    return _read_doc(user_id, session["document_id"])
+
+def classify(score: float) -> str:
+    """相似度分级：exact(100%) / strong(>=90%) / hint(70~90%) / independent(<70%)。"""
+    if score >= 1.0:
+        return "exact"
+    if score >= THRESHOLD_STRONG:
+        return "strong"
+    if score >= THRESHOLD_HINT:
+        return "hint"
+    return "independent"
+
+
+def precheck_upload(user_id: int, filename: str, paragraphs, sha256: Optional[str] = None,
+                    exclude_session_id: Optional[str] = None) -> Dict:
+    """上传预检：在本人范围内比较原件哈希、规范化正文与相似度（不调用模型）。
+
+    返回候选列表（按相似度降序），每个候选都带 document_id 供用户确认关联。
+    是否关联由用户确认，预检不会把新上传的文件归入任何文档。
+    """
+    from app.services.word_opt_service import list_sessions
+    with registry_guard(user_id):
+        # 旧会话补登记（幂等），保证候选都能提供可关联的 document_id。
+        _adopt_legacy(user_id)
+    new_fp = fp.build_fingerprint(filename, paragraphs, sha256=sha256)
+    new_name = fp.normalize_name(filename)
+    candidates = []
+    for summary in list_sessions(user_id=user_id, is_admin=False):
+        sid = summary["session_id"]
+        if exclude_session_id and sid == exclude_session_id:
+            # 刚上传的会话本身不能成为自己的候选。
+            continue
+        if summary.get("pending_link"):
+            # 用户尚未确认关联（或已放弃）的上传不参与匹配。
+            continue
+        existing = _fingerprint_of(sid)
+        if not existing:
+            continue
+        score = fp.similarity_of(new_fp, existing)
+        if score < THRESHOLD_HINT:
+            continue
+        meta = session_meta(sid)
+        meta["score"] = score
+        meta["level"] = classify(score)
+        meta["name_match"] = bool(new_name) and new_name == existing.get("name_norm")
+        meta["title_match"] = bool(new_fp["title"]) and new_fp["title"] == existing.get("title")
+        candidates.append(meta)
+    candidates.sort(key=lambda c: (c["score"], c["name_match"], c["title_match"]), reverse=True)
+    return {
+        "candidates": candidates[:MAX_CANDIDATES],
+        "suggestion": candidates[0]["level"] if candidates else "independent",
+    }
+
+
+def attach_session(user_id: int, session_id: str, document_id: Optional[str] = None,
+                   parent_session_id: Optional[str] = None) -> Dict:
+    """上传确认后，把新会话登记到文档（新建文档，或作为已有文档的新版本）。
+
+    只负责「首次登记」：
+    - 会话已属于同一文档：幂等返回，不重复登记。
+    - 会话已属于其他文档：拒绝。已登记的会话不能同时出现在两个文档里，请改用移动关联。
+    无论操作人是谁，登记都记在会话所有者名下：管理员可以代为操作，
+    但不会把别人的会话登记到管理员自己的文档里。
+    """
+    from app.services.word_opt_service import get_session, save_session
+    from app.services.word_locks import session_lock
+    session = get_session(session_id)
+    if not session:
+        raise LookupError("会话不存在")
+    owner_id = _owner_id(session)
+    with registry_guard(owner_id, document_id):
+        with session_lock(session_id):
+            session = get_session(session_id)
+            if not session:
+                raise LookupError("会话不存在")
+            current = session.get("document_id")
+            if current:
+                if document_id is None or current == document_id:
+                    return _read_doc(owner_id, current)
+                raise ValueError("该版本已关联到其他文档，如需调整请使用移动关联")
+            if document_id:
+                target = _read_doc(owner_id, document_id)
+                if not target:
+                    raise LookupError("目标文档不存在")
+                if parent_session_id and not any(
+                        v["session_id"] == parent_session_id for v in target["versions"]):
+                    raise ValueError("父版本不属于目标文档")
+            _register(session, owner_id, document_id=document_id,
+                      parent_session_id=parent_session_id, kind="upload")
+            session.pop("pending_link", None)
+            save_session(session)
+    return _read_doc(owner_id, session["document_id"])
+
+
+def _owner_id(session: Dict) -> int:
+    """会话所有者的用户 id。没有所有者的旧会话按 0 处理（仅管理员可见）。"""
+    try:
+        return int(session.get("user_id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+def remove_registration(session: Dict, user_id: Optional[int], is_admin: bool = False) -> None:
+    """删除会话前，把它从所属文档的版本列表中移出（文档为空时移除登记）。"""
+    from app.services.word_locks import document_lock
+    document_id = session.get("document_id")
+    if not document_id:
+        return
+    owner_id = session.get("user_id")
+    if owner_id is None or (not is_admin and user_id is not None and owner_id != user_id):
+        return
+    with document_lock(document_id):
+        doc = _read_doc(owner_id, document_id)
+        if not doc:
+            return
+        _remove_from_doc(doc, session["session_id"])
+        if doc["versions"]:
+            _write_doc(owner_id, document_id, doc)
+        else:
+            try:
+                os.remove(_doc_path(owner_id, document_id))
+            except OSError:
+                pass

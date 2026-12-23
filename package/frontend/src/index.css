@@ -300,3 +300,10 @@ code {
   background-size: 200% 100% !important;
   animation: aigc-success-sweep 0.7s ease-in-out !important;
 }
+
+/* 选段模式：文档预览中被勾选、准备重新生成建议的句子 */
+.docx-aigc-mark.docx-aigc-picked {
+  outline: 2px solid #7c3aed !important;
+  outline-offset: 1px;
+  background-color: #ede9fe !important;
+}

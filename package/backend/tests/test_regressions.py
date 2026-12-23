@@ -11,10 +11,7 @@ from unittest.mock import AsyncMock, patch
 import docx
 from sse_starlette.event import ensure_bytes
 
-tmp = tempfile.TemporaryDirectory()
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-os.environ.update(DATA_DIR=tmp.name, DATABASE_URL="sqlite:///" + tmp.name + "/test.db",
-                  API_REQUEST_INTERVAL="0", USE_STREAMING="false")
+import _test_env  # noqa: F401  建立共用的临时数据目录与数据库环境
 from app.database import Base, SessionLocal, engine
 from app.models.models import OptimizationSession, OptimizationSegment, User
 from app.routes.optimization import stop_session
@@ -24,8 +21,8 @@ from app.services.stream_manager import stream_manager
 
 
 def tearDownModule():
+    # 临时环境由 _test_env 在进程退出时统一回收，这里只释放连接。
     engine.dispose()
-    tmp.cleanup()
 
 
 class WordTests(unittest.IsolatedAsyncioTestCase):
@@ -35,7 +32,7 @@ class WordTests(unittest.IsolatedAsyncioTestCase):
         doc = docx.Document()
         doc.add_paragraph("标题")
         doc.add_paragraph(self.sentence * count)
-        path = Path(tmp.name) / "sample.docx"
+        path = Path(os.environ["DATA_DIR"]) / "sample.docx"
         doc.save(path)
         return word.parse_docx_to_session(str(path), path.name, user_id=1)["session_id"]
 

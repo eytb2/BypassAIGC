@@ -5,10 +5,12 @@ import {
   ArrowLeft, Download, CheckCircle, AlertCircle, FileText,
   Sparkles, RefreshCw, Check, Undo2, ChevronRight, ChevronLeft,
   Loader2, Sparkle, RotateCcw, Keyboard, CheckCircle2,
-  ListChecks, Zap, X
+  ListChecks, Zap, X, Lock
 } from 'lucide-react';
 import * as docx from 'docx-preview';
-import { wordOptAPI } from '../api';
+import { wordOptAPI, wordDocsAPI } from '../api';
+import SentenceHistoryPanel from '../components/word/SentenceHistoryPanel';
+import VersionToolbar from '../components/word/VersionToolbar';
 
 const MODE_NAMES = {
   paper_polish_enhance: '学术改写 + 增强',
@@ -142,7 +144,7 @@ function wrapRangeInElement(parentEl, searchText, sentence, onSelect, isSweep = 
         : '待修改标红 (点击查看 3 条 AI 润色建议)';
       mark.onclick = (e) => {
         e.stopPropagation();
-        onSelect(sentence.id);
+        onSelect(sentence.id, e);
       };
 
       const contents = range.extractContents();
@@ -222,6 +224,8 @@ const WordSessionDetailPageContent = () => {
   // 进阶效率特性状态
   const [showDiff, setShowDiff] = useState(true); // 词级 Diff 对比高亮开关
   const [autoAdvance, setAutoAdvance] = useState(true); // 采纳后自动下一处
+  const [selecting, setSelecting] = useState(false);     // 选段模式：点击句子即可勾选
+  const [selectedIds, setSelectedIds] = useState([]);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false); // 快捷键说明弹窗
   const [showBatchConfirmModal, setShowBatchConfirmModal] = useState(false); // 一键采纳确认弹窗
   const [mobileTab, setMobileTab] = useState('doc'); // 移动端双视图：'doc' (文档视图) | 'drawer' (AI建议视图)
@@ -238,6 +242,19 @@ const WordSessionDetailPageContent = () => {
   const hasAutoSelectedRef = useRef(false);
 
   const selectedSentenceIdRef = useRef(selectedSentenceId);
+  // 选段模式在事件回调里读取，使用 ref 避免闭包拿到过期的状态。
+  const selectedIdsRef = useRef(selectedIds);
+  useEffect(() => { selectedIdsRef.current = selectedIds; }, [selectedIds]);
+  // 选段变化后，同步更新文档预览中已勾选句子的样式。
+  useEffect(() => {
+    const container = docxContainerRef.current;
+    if (!container) return;
+    container.querySelectorAll('.docx-aigc-mark').forEach((el) => {
+      el.classList.toggle('docx-aigc-picked', selectedIds.includes(el.getAttribute('data-sentence-id')));
+    });
+  }, [selectedIds]);
+  const selectingRef = useRef(selecting);
+  useEffect(() => { selectingRef.current = selecting; }, [selecting]);
   useEffect(() => {
     selectedSentenceIdRef.current = selectedSentenceId;
   }, [selectedSentenceId]);
@@ -443,7 +460,13 @@ const WordSessionDetailPageContent = () => {
               if (p.index !== undefined && pElements[p.index]) {
                 const targetP = pElements[p.index];
                 if (targetP.textContent && targetP.textContent.includes(keyText)) {
-                  matched = wrapRangeInElement(targetP, keyText, s, (sid) => {
+                  matched = wrapRangeInElement(targetP, keyText, s, (sid, event) => {
+                    if (event?.shiftKey || selectingRef.current) {
+                      // 选段模式（或按住 Shift 点击）：勾选句子，不打开建议。
+                      setSelectedIds((ids) => (ids.includes(sid)
+                        ? ids.filter((id) => id !== sid) : [...ids, sid]));
+                      return;
+                    }
                     setSelectedSentenceId(sid);
                     setMobileTab('drawer');
                   }, isSweep);
@@ -454,7 +477,12 @@ const WordSessionDetailPageContent = () => {
               if (!matched) {
                 for (const pEl of pElements) {
                   if (pEl.textContent && pEl.textContent.includes(keyText)) {
-                    const success = wrapRangeInElement(pEl, keyText, s, (sid) => {
+                    const success = wrapRangeInElement(pEl, keyText, s, (sid, event) => {
+                      if (event?.shiftKey || selectingRef.current) {
+                        setSelectedIds((ids) => (ids.includes(sid)
+                          ? ids.filter((id) => id !== sid) : [...ids, sid]));
+                        return;
+                      }
                       setSelectedSentenceId(sid);
                       setMobileTab('drawer');
                     }, isSweep);
@@ -606,7 +634,7 @@ const WordSessionDetailPageContent = () => {
         }
       }
 
-      const res = await wordOptAPI.applySuggestion(sessionId, sentence.id, targetText, suggestionId);
+      const res = await wordOptAPI.applySuggestion(sessionId, sentence.id, targetText, suggestionId, session.revision);
       setSession(res.data);
       toast.success(sentence.is_applied ? '已成功切换采纳方案！' : '已确认接受采纳修改！');
 
@@ -631,7 +659,7 @@ const WordSessionDetailPageContent = () => {
 
     try {
       setIsApplying(true);
-      const res = await wordOptAPI.restoreSentence(sessionId, sentence.id);
+      const res = await wordOptAPI.restoreSentence(sessionId, sentence.id, session.revision);
       setSession(res.data);
       toast.success('已还原为采纳前原文');
 
@@ -655,7 +683,7 @@ const WordSessionDetailPageContent = () => {
   const handleBatchApplyAll = async () => {
     try {
       setIsApplying(true);
-      const res = await wordOptAPI.batchApplyAll(sessionId);
+      const res = await wordOptAPI.batchApplyAll(sessionId, session.revision);
       const { session: newSession, applied_count, skipped_count } = res.data || {};
       setSession(newSession || res.data);
       if (skipped_count > 0) {
@@ -824,6 +852,8 @@ const WordSessionDetailPageContent = () => {
 
   const modifiedCount = session.modified_count || 0;
   const needModCount = session.need_mod_count || 0;
+  // 已定稿锁定的版本：正文不可修改，界面上直接禁用会改动正文的操作。
+  const isLocked = Boolean(session.locked);
   const progressPercent = needModCount > 0 ? Math.round((modifiedCount / needModCount) * 100) : 100;
 
   // 判断当前选中的建议方案是否已经被采纳
@@ -891,10 +921,12 @@ const WordSessionDetailPageContent = () => {
           {/* 一键采纳全部首选方案 */}
           <button
             onClick={() => setShowBatchConfirmModal(true)}
-            disabled={session.status === 'processing' || modifiedCount >= needModCount || isApplying}
+            disabled={isLocked || session.status === 'processing' || modifiedCount >= needModCount || isApplying}
             className="flex items-center gap-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200/80 font-medium py-1 px-2 sm:py-1.5 sm:px-3 rounded-lg sm:rounded-xl transition-all text-[12px] sm:text-[13px] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap flex-shrink-0"
             title={
-              session.status === 'processing'
+              isLocked
+                ? '该版本已定稿锁定，请先解锁或复制为新草稿'
+                : session.status === 'processing'
                 ? '后台全量检索与生成建议中，暂不可批量采纳'
                 : modifiedCount >= needModCount
                 ? '全部待修改句均已完成采纳'
@@ -991,6 +1023,32 @@ const WordSessionDetailPageContent = () => {
           <span className="text-blue-100 text-[12px] hidden md:inline">
             待优化句段已标红，已采纳句段已标绿，按 J/K 可快速翻阅，按 1/2/3 挑选方案
           </span>
+        </div>
+      )}
+
+      {/* 版本工具条：查重率 / 备注、定稿锁定、复制为新草稿、复查标记 */}
+      <VersionToolbar
+        session={session}
+        activeSentenceId={selectedSentenceId}
+        selecting={selecting}
+        selectedIds={selectedIds}
+        onToggleSelecting={(next, focusId) => {
+          const enable = typeof next === 'boolean' ? next : !selecting;
+          setSelecting(enable);
+          if (!enable) setSelectedIds([]);
+          if (focusId) setSelectedSentenceId(focusId);
+        }}
+        onChanged={(updated) => setSession((prev) => ({ ...prev, ...updated }))}
+        onRevisionConflict={() => loadSession(false)}
+        onForked={() => loadSession(false)}
+      />
+
+      {/* 选段模式提示条 */}
+      {selecting && (
+        <div className="flex items-center justify-between gap-3 bg-blue-600 px-4 py-1.5 text-[12px] text-white" role="status">
+          <span>选段模式：在文档中点击标红或标绿的句子，勾选需要重新生成建议的句子（再次点击可取消勾选）。选好后点击上方的“复制并重新生成所选句子”。未勾选的句子会原样保留。</span>
+          <button type="button" onClick={() => { setSelecting(false); setSelectedIds([]); }}
+            className="flex-none rounded-lg bg-blue-700 px-2.5 py-1 font-medium hover:bg-blue-800">退出选段</button>
         </div>
       )}
 
@@ -1327,6 +1385,14 @@ const WordSessionDetailPageContent = () => {
                     />
                   )}
                 </div>
+
+                {/* 修改历史：前文、后文、方式、时间；可跨版本查看并采用旧句 */}
+                <SentenceHistoryPanel
+                  sessionId={sessionId}
+                  sentenceId={selectedSentenceData.sentence.id}
+                  revision={session.revision}
+                  onChanged={(updated) => setSession(updated)}
+                />
               </>
             )}
           </div>
@@ -1352,7 +1418,7 @@ const WordSessionDetailPageContent = () => {
               <button
                 data-testid="apply-suggestion-btn"
                 onClick={handleApply}
-                disabled={isApplying || isGenerating || isSelectedSuggestionAlreadyApplied}
+                disabled={isLocked || isApplying || isGenerating || isSelectedSuggestionAlreadyApplied}
                 className={`w-full flex items-center justify-center gap-2 font-semibold py-2.5 rounded-xl shadow-xs transition-all text-[15px] ${
                   isSelectedSuggestionAlreadyApplied
                     ? 'bg-emerald-50 text-emerald-600 border border-emerald-200 cursor-default'
@@ -1371,6 +1437,11 @@ const WordSessionDetailPageContent = () => {
                     <CheckCircle className="w-4 h-4 text-emerald-600" />
                     <span>当前方案已在文档中生效</span>
                   </>
+                ) : isLocked ? (
+                  <>
+                    <Lock className="w-4 h-4" />
+                    <span>已定稿锁定，正文不可修改</span>
+                  </>
                 ) : selectedSentenceData.sentence.is_applied ? (
                   <>
                     <RotateCcw className="w-4 h-4 stroke-[2.5]" />
@@ -1388,7 +1459,7 @@ const WordSessionDetailPageContent = () => {
               {selectedSentenceData.sentence.is_applied && (
                 <button
                   onClick={handleRestore}
-                  disabled={isApplying}
+                  disabled={isApplying || isLocked}
                   className="w-full flex items-center justify-center gap-1.5 text-gray-500 hover:text-red-600 py-1.5 text-[13px] hover:bg-gray-100 rounded-lg transition-colors"
                 >
                   <Undo2 className="w-3.5 h-3.5" />
