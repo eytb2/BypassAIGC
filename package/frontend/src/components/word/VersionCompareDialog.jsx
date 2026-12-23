@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import toast from 'react-hot-toast';
 import { ArrowRight, Download, FileText, Loader2, Minus, Plus, RefreshCw, X } from 'lucide-react';
 import { wordDocsAPI } from '../../api';
@@ -61,21 +61,7 @@ export default function VersionCompareDialog({ document: doc, sessionId, onClose
     }
   };
 
-  const rows = useMemo(() => {
-    const all = result?.rows || [];
-    if (!result) return [];
-    if (otherIndex > currentIndex) {
-      // 用户把“较旧”的一方选成了位置靠后的版本：按时间顺序显示，旧内容在左、新内容在右。
-      return all.map((row) => ({
-        ...row,
-        type: row.type === 'added' ? 'removed' : row.type === 'removed' ? 'added' : row.type,
-        old: row.new,
-        new: row.old,
-      }));
-    }
-    return all;
-  }, [result, otherIndex, currentIndex]);
-
+  const rows = result?.rows || [];
   const visible = filter === 'all' ? rows : rows.filter((row) => row.type !== 'same');
   const counts = result?.counts || { same: 0, modified: 0, added: 0, removed: 0 };
 
@@ -93,7 +79,7 @@ export default function VersionCompareDialog({ document: doc, sessionId, onClose
         </div>
 
         <div className="flex flex-wrap items-center gap-2 border-b border-gray-100 px-4 py-3">
-          <select value={otherId} onChange={(event) => setOtherId(event.target.value)}
+          <select value={otherId} disabled={loading} onChange={(event) => { setResult(null); setOtherId(event.target.value); }}
             className="max-w-[260px] rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-[13px] text-gray-800">
             {versions.map((version, index) => (
               version.session_id === sessionId ? null : (
@@ -131,6 +117,9 @@ export default function VersionCompareDialog({ document: doc, sessionId, onClose
           </div>
         )}
 
+        {result?.limited_blocks > 0 && (
+          <p className="px-4 py-2 text-[12px] text-amber-700">有 {result.limited_blocks} 处大范围改写无法逐句对应，已按整段删除和新增显示。</p>
+        )}
         {error && <div className="px-4 py-2 text-[13px] text-red-600">{error}</div>}
 
         <div className="custom-scrollbar flex-1 overflow-y-auto px-4 py-3">

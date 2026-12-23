@@ -13,11 +13,11 @@
 
 旧数据没有指纹（非破坏性兼容）：不迁移、不删除。能否确认是本人的数据，按
 「归属 ID 相同、账号创建时间不晚于会话、邮箱没有矛盾」判断；缺少判断所需的信息时
-无法确认，保持原有行为。
+无法确认时不向普通账号开放，文件原样保留。
 """
 
 import hashlib
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 OWNER_KEY_FIELD = "owner_key"
@@ -37,7 +37,10 @@ def _parse(value) -> Optional[datetime]:
     if not raw:
         return None
     try:
-        return datetime.fromisoformat(raw)
+        value = datetime.fromisoformat(raw)
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
     except (TypeError, ValueError):
         return None
 
@@ -73,6 +76,9 @@ def legacy_confirmed(session: dict, user) -> Optional[bool]:
         return False
     session_email = (session.get("user_email") or "").strip().lower()
     account_email = (getattr(user, "email", None) or "").strip().lower()
+    # 部分旧版把管理员列表中的显示文字写回了邮箱字段。
+    if session_email == "管理员自建" and user.is_admin and not account_email:
+        return True
     if session_email and account_email and session_email != account_email:
         return False
     if session_email and not account_email:
@@ -82,27 +88,28 @@ def legacy_confirmed(session: dict, user) -> Optional[bool]:
 
 def verify_session_owner(session: dict, user) -> bool:
     """会话是否属于当前账号。所有按会话访问的路径都应经过这里。"""
-    expected = owner_key_of(user)
+    if session.get("user_id") != user.id:
+        return False
     stored = session_owner_key(session)
     if stored:
-        return bool(expected) and stored == expected
-    if session.get("user_id") != getattr(user, "id", None):
-        return False
-    confirmed = legacy_confirmed(session, user)
-    # 无法确认时保持原有行为（按归属 ID 兼容），不拒绝访问，也不改动数据。
-    return confirmed is not False
+        return stored == owner_key_of(user)
+    return legacy_confirmed(session, user) is True
+
+
+def current_owner_key(user_id: int, session=None) -> Optional[str]:
+    """从当前数据库验证文件所有者。缺少身份信息时保留文件但不授予访问权。"""
+    from app.database import SessionLocal
+    from app.models.models import User
+    if not user_id:
+        return None
+    with SessionLocal() as db:
+        user = db.get(User, user_id)
+        if not user or (session is not None and not verify_session_owner(session, user)):
+            return None
+        return owner_key_of(user)
 
 
 def session_owned_by_identity(session: dict, user_id: int, owner_key: Optional[str]) -> bool:
-    """在已经拿到账号 id 与指纹的场合（如列表过滤）判断归属，避免逐个加载账号。"""
-    stored = session_owner_key(session)
-    if stored:
-        return owner_key is not None and stored == owner_key
-    return session.get("user_id") == user_id
-
-
-def stamp_session(session: dict, user) -> None:
-    """把账号身份指纹写入会话（只写指纹本身，不写任何凭据）。"""
-    key = owner_key_of(user)
-    if key:
-        session[OWNER_KEY_FIELD] = key
+    if not owner_key or session.get("user_id") != user_id:
+        return False
+    return (session_owner_key(session) or current_owner_key(user_id, session)) == owner_key

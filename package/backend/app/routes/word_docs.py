@@ -15,7 +15,7 @@ from app.database import get_db
 from app.models.models import User
 from app.services import word_docs_service as docs
 from app.services import word_edit_service as edit
-from app.services.word_identity import owner_key_of, verify_session_owner
+from app.services.word_identity import owner_key_of, verify_session_owner, current_owner_key
 from fastapi.concurrency import run_in_threadpool
 from app.services import word_import_service as imports
 from app.services.word_opt_service import get_session
@@ -72,7 +72,7 @@ class LinkRequest(BaseModel):
 
 
 def _is_admin(user: User) -> bool:
-    return bool(getattr(user, "is_admin", False) or user.card_key == "AIGC888888")
+    return bool(user.is_admin)
 
 
 def _owns(session: Dict, user: User) -> bool:
@@ -106,7 +106,10 @@ def _owner_of(session_id: str, user: User) -> int:
     session = get_session(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="会话不存在或无权访问")
-    return _owner_id(session)
+    owner = _owner_id(session)
+    if not current_owner_key(owner, session):
+        raise HTTPException(status_code=404, detail="会话归属无法确认")
+    return owner
 
 
 @router.post("/session/{session_id}/link")
@@ -121,7 +124,7 @@ async def confirm_link(session_id: str, req: LinkRequest, background_tasks: Back
     user = _current_user(card_key, db)
     _require_owned(session_id, user)
     try:
-        doc = docs.attach_session(_owner_of(session_id, user), session_id,
+        doc = await run_in_threadpool(docs.attach_session, _owner_of(session_id, user), session_id,
                                   req.document_id, req.parent_session_id)
     except Exception as exc:
         raise _translate(exc) or HTTPException(status_code=500, detail="关联失败")
@@ -156,7 +159,7 @@ async def move_session(session_id: str, req: LinkRequest, card_key: Optional[str
     if not target:
         raise HTTPException(status_code=404, detail="目标文档不存在或无权访问")
     try:
-        return docs.link_session(user.id, session_id, req.document_id, req.parent_session_id)
+        return await run_in_threadpool(docs.link_session, user.id, session_id, req.document_id, req.parent_session_id)
     except Exception as exc:
         raise _translate(exc) or HTTPException(status_code=500, detail="关联失败")
 
@@ -168,7 +171,8 @@ async def unlink_session(session_id: str, card_key: Optional[str] = Query(None),
     user = _current_user(card_key, db)
     _require_owned(session_id, user)
     try:
-        return docs.unlink_session(_owner_of(session_id, user), session_id, owner_key_of(user))
+        owner = _owner_of(session_id, user)
+        return docs.unlink_session(owner, session_id, current_owner_key(owner))
     except Exception as exc:
         raise _translate(exc) or HTTPException(status_code=500, detail="解除关联失败")
 
@@ -234,7 +238,8 @@ async def fork_session(session_id: str, req: ForkRequest, background_tasks: Back
     user = _current_user(card_key, db)
     _require_owned(session_id, user)
     try:
-        draft = version.fork_session(session_id, _owner_of(session_id, user), scope=req.scope,
+        owner = _owner_of(session_id, user)
+        draft = await run_in_threadpool(version.fork_session, session_id, owner, scope=req.scope, owner_key=current_owner_key(owner),
                                      sentence_ids=req.sentence_ids, label=req.label)
     except Exception as exc:
         raise _translate(exc) or HTTPException(status_code=500, detail="复制失败")
@@ -265,15 +270,14 @@ async def sentence_history(session_id: str, card_key: Optional[str] = Query(None
     history = list(edit.read_history(session_id, sentence_id))
     if scope == "all":
         history.extend(_related_history(session_id, session, sentence_id, user))
+    if session.get("document_id"):
+        doc = docs.get_document(session["user_id"], session["document_id"]) or {}
+        numbers = {v["session_id"]: i for i, v in enumerate(
+            sorted(doc.get("versions", []), key=lambda v: v.get("order", 0)), 1)}
+        for entry in history:
+            entry["version_number"] = numbers.get(entry.get("session_id") or session_id)
     history.sort(key=lambda entry: entry.get("at") or "")
     return {"history": history, "revision": session.get("revision", 0)}
-
-
-def _original_hash(session_id: str) -> Optional[str]:
-    """版本原件的哈希，用于判断两个版本是否基于同一份原件。"""
-    from app.services import word_fingerprint as fingerprint
-    from app.services.word_opt_service import session_path
-    return fingerprint.file_sha256(os.path.join(session_path(session_id), "original.docx"))
 
 
 def _related_history(session_id: str, session: Dict, sentence_id: Optional[str], user) -> List[Dict]:
@@ -325,7 +329,7 @@ async def adopt_old_sentence(session_id: str, req: AdoptOldRequest,
 
 
 @router.get("/session/{session_id}/compare")
-async def compare_versions(session_id: str, other: Optional[str] = Query(None),
+async def compare_versions(session_id: str, other: Optional[str] = Query(None), import_preview: bool = False,
                            card_key: Optional[str] = Query(None), db: Session = Depends(get_db)):
     """任意两个版本的逐句对比（增删改）。other 为旧版本，session_id 为新版本。"""
     from app.services.word_compare_service import compare_sessions
@@ -341,7 +345,9 @@ async def compare_versions(session_id: str, other: Optional[str] = Query(None),
     if not old_session or not new_session:
         raise HTTPException(status_code=404, detail="版本不存在")
     # 逐句对齐是纯计算且可能较慢（长文档可达数秒）：放到线程池中执行，不阻塞其他请求。
-    result = await run_in_threadpool(compare_sessions, old_session, new_session)
+    if import_preview and not new_session.get("pending_link"):
+        raise HTTPException(status_code=409, detail="请重新上传外部文档")
+    result = await run_in_threadpool(compare_sessions, old_session, new_session, import_preview=import_preview)
     result["old_session_id"] = other
     result["new_session_id"] = session_id
     return result
@@ -363,12 +369,10 @@ async def discard_precheck(req: DiscardPrecheckRequest, card_key: Optional[str] 
     from app.routes.word_opt import is_admin_user
     user = _current_user(card_key, db)
     _require_owned(req.session_id, user)
-    session = get_session(req.session_id)
-    if not session.get("pending_link"):
-        raise HTTPException(status_code=409, detail="该版本已确认关联，不能作为临时上传删除")
     from app.services.word_opt_service import delete_session
-    delete_session(req.session_id, user_id=user.id, is_admin=is_admin_user(user),
-                   owner_key=None if is_admin_user(user) else owner_key_of(user))
+    if not await run_in_threadpool(delete_session, req.session_id, user_id=user.id,
+                                   is_admin=is_admin_user(user), owner_key=owner_key_of(user), pending_only=True):
+        raise HTTPException(status_code=409, detail="该上传已确认或已被清理")
     return {"discarded": req.session_id}
 
 

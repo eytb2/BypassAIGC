@@ -68,7 +68,8 @@ def update_meta(session_id: str, *, check_rate=None, aigc_rate=None, note=None,
 
 
 def fork_session(session_id: str, user_id: int, *, scope: str = "full",
-                sentence_ids: Optional[List[str]] = None, label: Optional[str] = None) -> Dict:
+                sentence_ids: Optional[List[str]] = None, label: Optional[str] = None,
+                owner_key: Optional[str] = None) -> Dict:
     """从任意版本复制当前全文，作为同一文档下的新草稿继续修改。
 
     三种范围都会完整复制父版本「当前」的全部内容：已采纳或手改过的句子原样保留，
@@ -90,19 +91,12 @@ def fork_session(session_id: str, user_id: int, *, scope: str = "full",
     if sentence_ids and scope != "selection":
         raise ValueError("只有选段复制可以指定句子")
     # 固定加锁顺序：先文档锁（按 id 排序）再会话锁，与其他「文档+会话」操作保持一致，避免死锁。
-    from contextlib import ExitStack
-    from app.services.word_locks import document_lock, lock_for
-    from app.services.word_docs_service import _owner_id
+    from app.services.word_docs_service import _owner_id, registry_guard
+    from app.services.word_identity import session_owned_by_identity
     preview = get_session(session_id)
     if preview is None:
         raise LookupError("版本不存在")
-    with ExitStack() as stack:
-        if preview.get("document_id"):
-            stack.enter_context(document_lock(preview["document_id"]))
-        else:
-            # 尚未登记的旧版会话：新建文档与查重需要整体原子化，因此取用户登记锁。
-            stack.enter_context(lock_for("user:" + str(int(user_id))))
-        stack.enter_context(session_lock(session_id))
+    with registry_guard(user_id, preview.get("document_id")), session_lock(session_id):
         source = get_session(session_id)
         if source is None:
             raise LookupError("版本不存在")
@@ -112,17 +106,20 @@ def fork_session(session_id: str, user_id: int, *, scope: str = "full",
         if _owner_id(source) != int(user_id):
             # 复制出的草稿只能登记在会话所有者名下。
             raise LookupError("版本不存在")
+        if owner_key:
+            if not session_owned_by_identity(source, user_id, owner_key):
+                raise LookupError("版本不存在")
+            source["owner_key"] = owner_key
         if not source.get("document_id"):
             # 旧版会话尚未登记到任何文档：先把它登记为独立文档，草稿才能归入同一份文档。
             _register(source, user_id, kind="upload")
             save_session(source)
-            stack.enter_context(document_lock(source["document_id"]))
         new_id = str(uuid.uuid4())
         source_dir = os.path.join(DATA_DIR, session_id)
         new_dir = os.path.join(DATA_DIR, new_id)
-        os.makedirs(new_dir, exist_ok=True)
-        shutil.copyfile(os.path.join(source_dir, "original.docx"), os.path.join(new_dir, "original.docx"))
         draft = copy.deepcopy(source)
+        draft.pop("imported_from", None)
+        draft.pop("linked_from", None)
         draft["session_id"] = new_id
         regenerate_count = 0
         draft["status"] = "processing"
@@ -165,6 +162,7 @@ def fork_session(session_id: str, user_id: int, *, scope: str = "full",
                 else:
                     target = sentence["id"] in chosen
                 if target:
+                    sentence["selected_suggestion_id"] = None
                     sentence["regenerate"] = True
                     regenerate_count += 1
                     sentence["needs_mod"] = True
@@ -184,9 +182,17 @@ def fork_session(session_id: str, user_id: int, *, scope: str = "full",
         draft.pop("check_rate", None)
         draft.pop("aigc_rate", None)
         draft["note"] = ""
-        _register(draft, user_id, document_id=source.get("document_id"),
-                  parent_session_id=session_id, kind="fork", label=draft["label"])
-        save_session(draft)
+        os.makedirs(new_dir)
+        try:
+            shutil.copyfile(os.path.join(source_dir, "original.docx"), os.path.join(new_dir, "original.docx"))
+            _register(draft, user_id, document_id=source["document_id"],
+                      parent_session_id=session_id, kind="fork", label=draft["label"])
+            save_session(draft)
+        except Exception:
+            from app.services.word_docs_service import remove_registration
+            remove_registration(draft, user_id, owner_key=owner_key)
+            shutil.rmtree(new_dir, ignore_errors=True)
+            raise
     return draft
 
 

@@ -14,7 +14,7 @@ from app.models.models import User
 from app.config import settings
 from app.services.ai_service import AIService
 from app.services import word_opt_service
-from app.services.word_identity import owner_key_of, session_owned_by_identity, verify_session_owner
+from app.services.word_identity import owner_key_of, verify_session_owner
 from fastapi.concurrency import run_in_threadpool
 from app.services.word_opt_service import (
     parse_docx_to_session,
@@ -63,7 +63,7 @@ def json_response(data, status_code: int = 200) -> JSONResponse:
 
 
 def is_admin_user(user: User) -> bool:
-    return bool(getattr(user, "is_admin", False) or user.card_key == "AIGC888888")
+    return bool(user.is_admin)
 
 
 def get_user_word_session(
@@ -89,6 +89,8 @@ def get_user_word_session(
         # 账号被删除后 id 可能被新账号复用：按稳定账号身份校验，而不只比较 user_id。
         raise HTTPException(status_code=404, detail="会话不存在或无权访问")
 
+    if session.get("pending_link") and request.method != "GET":
+        raise HTTPException(status_code=409, detail="请先确认上传")
     return session, user
 
 
@@ -137,6 +139,9 @@ async def upload_docx(
     if mode not in valid_modes:
         mode = "paper_polish_enhance"
 
+    if not owner_key_of(user):
+        raise HTTPException(status_code=403, detail="账号身份信息不完整，无法登记新文档")
+    pending = (precheck or "").strip().lower() in ("1", "true", "yes")
     user_id = user.id
     user_email = user.email
 
@@ -154,7 +159,7 @@ async def upload_docx(
             processing_mode=mode,
             user_id=user_id,
             user_email=user_email,
-            owner_key=owner_key_of(user),
+            owner_key=owner_key_of(user), persist=not pending,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Word 文档解析失败: {str(e)}")
@@ -164,7 +169,7 @@ async def upload_docx(
 
     from app.services import word_docs_service as docs
     from app.services import word_fingerprint as fingerprint
-    if (precheck or "").strip().lower() in ("1", "true", "yes"):
+    if pending:
         # 仅预检：比较原件哈希、规范化正文与相似度，不调用模型。
         # 必须先标记「等待用户确认」再做预检，否则预检中的旧会话归集会把本次上传直接登记成文档。
         from app.services.word_locks import session_lock
@@ -180,7 +185,7 @@ async def upload_docx(
         with session_lock(session_data["session_id"]):
             save_session(session_data)
         sha256 = fingerprint.file_sha256(os.path.join(word_opt_service.DATA_DIR, session_data["session_id"], "original.docx"))
-        session_data["precheck"] = docs.precheck_upload(
+        session_data["precheck"] = await run_in_threadpool(docs.precheck_upload,
             user_id, file.filename, session_data["paragraphs"], sha256=sha256,
             exclude_session_id=session_data["session_id"], owner_key=owner_key_of(user))
         return session_data

@@ -43,21 +43,24 @@ export default function ImportDocumentDialog({ session, onClose, onImported }) {
       toast.error('请选择 .docx 格式的 Word 文档');
       return;
     }
+    let pendingId;
     setStep(STEP.UPLOADING);
     setError('');
     try {
       // 预检上传：只解析文件，不调用模型。
       const { data } = await wordOptAPI.uploadDocx(file, session.processing_mode, null, { precheck: true });
       const uploaded = { sessionId: data.session_id, filename: data.filename || file.name };
+      pendingId = uploaded.sessionId;
       setUpload(uploaded);
       // 与当前版本逐句对齐，供用户在确认前查看。
-      const { data: alignment } = await wordDocsAPI.compareVersions(uploaded.sessionId, session.session_id);
+      const { data: alignment } = await wordDocsAPI.compareVersions(uploaded.sessionId, session.session_id, true);
       setPreview(alignment);
       setStep(STEP.PREVIEW);
     } catch (err) {
       console.error('读取外部文档失败:', err);
       setError(err.response?.data?.detail || '读取外部文档失败');
-      await discardUpload();
+      if (pendingId) await wordDocsAPI.discardPrecheck(pendingId).catch(() => {});
+      setUpload(null);
       setStep(STEP.PICK);
     }
   };
@@ -86,7 +89,7 @@ export default function ImportDocumentDialog({ session, onClose, onImported }) {
             <h3 className="text-[15px] font-bold text-gray-900">导入外部文档</h3>
             <p className="text-[12px] text-gray-500">把在外部修改过的 Word 导入为这份文档的新版本</p>
           </div>
-          <button type="button" onClick={close} disabled={step === STEP.SAVING}
+          <button type="button" onClick={close} disabled={step === STEP.SAVING || step === STEP.UPLOADING}
             className="rounded-lg p-1.5 text-gray-400 hover:bg-gray-200/60 hover:text-gray-700 disabled:opacity-50" title="关闭">
             <X className="h-5 w-5" />
           </button>
@@ -158,16 +161,16 @@ export default function ImportDocumentDialog({ session, onClose, onImported }) {
                       <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold text-gray-500">
                         {row.type === 'added' && <Plus className="h-3 w-3 text-emerald-600" />}
                         {row.type === 'removed' && <Minus className="h-3 w-3 text-red-600" />}
-                        {{ added: '新增', removed: '删除', modified: '修改' }[row.type]}
+                        {row.preserve ? '外部文件沿用原句，将保留当前改写' : { added: '新增', removed: '删除', modified: '修改' }[row.type]}
                       </div>
                       {row.old && (
                         <p className={`text-[13px] leading-relaxed ${row.type === 'removed' ? 'text-red-800 line-through decoration-red-300' : 'text-gray-600'}`}>
-                          {row.old.text}
+                          {row.preserve && '保留的改写：'}{row.old.text}
                         </p>
                       )}
-                      {row.type === 'modified' && <p className="my-1 text-center text-gray-400">↓</p>}
+                      {!row.preserve && row.type === 'modified' && <p className="my-1 text-center text-gray-400">↓</p>}
                       {row.new && (
-                        <p className="text-[13px] leading-relaxed text-gray-900">{row.new.text}</p>
+                        <p className="text-[13px] leading-relaxed text-gray-900">{row.preserve && '外部原句：'}{row.new.text}</p>
                       )}
                     </li>
                   ))}
@@ -178,9 +181,8 @@ export default function ImportDocumentDialog({ session, onClose, onImported }) {
                 <p className="font-semibold">导入后会发生什么</p>
                 <ul className="mt-1 list-disc space-y-0.5 pl-4">
                   <li>外部文档会成为这份文档的一个新版本，它本身被原样保存，导出时以它为原件。</li>
-                  <li>外部文档已经包含当前版本里已确认修改的句子，会标为已采纳。</li>
-                  <li>外部文档仍是原来写法的句子，以外部文档为准：系统里对这句话的修改不会覆盖它。</li>
-                  <li>外部文档改成了另一种写法的句子，以外部内容为准，并记入这句话的修改历史；之前对这些句子的修改记录仍然可以在历史中查看。</li>
+                  <li>外部文件未改动的原句会保留当前版本已确认的修改。</li>
+                  <li>外部文件另有改写时，采用外部文字，并在逐句历史中记录这次变化。</li>
                   <li>当前版本不会被改动，可以随时切回。</li>
                 </ul>
               </div>
@@ -201,7 +203,7 @@ export default function ImportDocumentDialog({ session, onClose, onImported }) {
             <div className="flex items-center gap-2">
               <button type="button" onClick={close}
                 className="rounded-xl bg-gray-100 px-4 py-2 text-[13px] font-semibold text-gray-700 hover:bg-gray-200">取消</button>
-              <button type="button" onClick={confirm} disabled={step === STEP.SAVING}
+              <button type="button" onClick={confirm} disabled={step === STEP.SAVING || step === STEP.UPLOADING}
                 className="flex items-center gap-1.5 rounded-xl bg-ios-blue px-5 py-2 text-[13px] font-semibold text-white hover:bg-blue-600 disabled:opacity-60">
                 {step === STEP.SAVING && <Loader2 className="h-3.5 w-3.5 animate-spin" />}确认导入
               </button>

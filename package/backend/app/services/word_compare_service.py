@@ -57,18 +57,15 @@ def _text(item) -> str:
 
 
 def _exact_anchors(old_keys: List[str], new_keys: List[str]) -> List[tuple]:
-    """按顺序找出两组句子中文字完全相同的对应关系（最长递增子序列），O(n log n)。
-
-    difflib.SequenceMatcher 在句子数量很多时明显变慢（实测 12000 句约 17 秒，20000 句约 64 秒），
-    因此这里先用哈希表找到候选，再求最长递增子序列。结果与 SequenceMatcher 的相同块数量一致。
-    """
-    positions: Dict[str, List[int]] = {}
+    """同一文字按出现次序配对，再选有序子序列，重复句也只占线性空间。"""
+    from collections import defaultdict, deque
+    positions = defaultdict(deque)
     for index, key in enumerate(new_keys):
-        positions.setdefault(key, []).append(index)
-    candidates: List[tuple] = []
+        positions[key].append(index)
+    candidates = []
     for old_index, key in enumerate(old_keys):
-        for new_index in positions.get(key, []):
-            candidates.append((new_index, old_index))
+        if positions[key]:
+            candidates.append((positions[key].popleft(), old_index))
     if not candidates:
         return []
     tails: List[int] = []          # 各长度子序列的最小结尾（新版本中的位置）
@@ -106,6 +103,10 @@ def align_with_limits(old: List, new: List) -> tuple:
     """
     old_keys = _keys(old)
     new_keys = _keys(new)
+    available = set(new_keys)
+    for index, sentence in enumerate(old):
+        if old_keys[index] not in available and _norm_orig(sentence) in available:
+            old_keys[index] = _norm_orig(sentence)
     anchors = _exact_anchors(old_keys, new_keys)
     aligned: List[Dict] = []
     old_pos = new_pos = 0
@@ -124,29 +125,14 @@ def align_with_limits(old: List, new: List) -> tuple:
         if old_index < len(old_keys):
             aligned.append({"type": "same", "old_index": old_index, "new_index": new_index})
         old_pos, new_pos = old_index + 1, new_index + 1
-    # 旧版本中已改写过的句子，在外部文档里仍是原来的写法：按原文字面匹配补回「相同」。
-    aligned = _recover_original_matches(old, new, aligned)
     return aligned, limited_blocks
 
 
 def align_sentences(old: List, new: List) -> List[Dict]:
     """对齐两组句子，返回逐句的对齐结果（只要结果、不关心是否近似时使用）。"""
     return align_with_limits(old, new)[0]
-def _recover_original_matches(old: List, new: List, aligned: List[Dict]) -> List[Dict]:
-    """把「与旧句最初原文相同」的句子对从修改 / 新增 / 删除改为相同。
 
-    SequenceMatcher 只比较当前文字，因此旧版本里已被改写的句子在外部文档中保留原写法时，
-    会被配成「修改」。这里把文字与旧句原文完全相同的配对改回「相同」。
-    """
-    result = []
-    for item in aligned:
-        oi, ni = item["old_index"], item["new_index"]
-        if oi is not None and ni is not None and item["type"] == "modified" and \
-                _norm(new[ni]) == _norm_orig(old[oi]):
-            result.append(dict(item, type="same"))
-        else:
-            result.append(item)
-    return result
+
 def _similarity(old_text: str, new_text: str) -> float:
     return difflib.SequenceMatcher(None, normalize_text(old_text), normalize_text(new_text),
                                    autojunk=False).ratio()
@@ -183,7 +169,7 @@ def _pair_replaced(old: List, new: List, old_range, new_range) -> tuple:
     old_len = [len(_norm(old[index])) for index in old_list]
     new_len = [len(_norm(new[index])) for index in new_list]
     average = (sum(old_len) / max(size_old, 1) + sum(new_len) / max(size_new, 1)) / 2
-    if size_old * size_new * average > BLOCK_WORK_BUDGET:
+    if size_old * size_new * max(average, 1) > BLOCK_WORK_BUDGET:
         result: List[Dict] = [{"type": "removed", "old_index": index, "new_index": None}
                               for index in old_list]
         result.extend({"type": "added", "old_index": None, "new_index": index} for index in new_list)
@@ -192,7 +178,7 @@ def _pair_replaced(old: List, new: List, old_range, new_range) -> tuple:
     for a in range(size_old):
         for b in range(size_new):
             score = _pair_score(old[old_list[a]], new[new_list[b]])
-            eligible = score >= MODIFY_THRESHOLD and min(old_len[a], new_len[b]) >= MIN_LENGTH_FOR_PAIRING
+            eligible = score == 1 or (score >= MODIFY_THRESHOLD and min(old_len[a], new_len[b]) >= MIN_LENGTH_FOR_PAIRING)
             similarity[a][b] = score if eligible else 0.0
     best = [[0.0] * (size_new + 1) for _ in range(size_old + 1)]
     for a in range(size_old - 1, -1, -1):
@@ -218,42 +204,30 @@ def _pair_replaced(old: List, new: List, old_range, new_range) -> tuple:
     return result, False
 
 
-def _old_keys(old_sentences: List[Dict]) -> List[str]:
-    return [item["norm"] for item in old_sentences]
-
-
-def _same_as_old(old_sentence: Dict, new_sentence: Dict) -> bool:
-    """新版本中的这句话与旧版本中的这句话是否是同一句。
-
-    旧版本里的句子可能已经在系统里改写过：外部文档既可能带着改写后的文字，
-    也可能保留着最初的原文。两种都算「同一句话」，否则大幅改写过的句子在外部文档里会被当成无关内容。
-    """
-    new_norm = new_sentence["norm"]
-    return new_norm == old_sentence["norm"] or new_norm == old_sentence["norm_orig"]
-
-
-def compare_sessions(old_session: Dict, new_session: Dict) -> Dict:
-    """逐句对比两个版本。返回对齐结果与增删改统计。
-
-    对齐时同时考虑旧版本句子的「当前文字」与「最初原文」：旧版本里被大幅改写过的句子，
-    在外部文档中若仍是原来的写法，也能被识别为同一句话。
-    """
+def compare_sessions(old_session: Dict, new_session: Dict, *, import_preview=False) -> Dict:
+    """原文仅用于定位，变更类型以两版实际文字为准。导入时显式标记保留的改写。"""
     old_sentences = _sentences_of(old_session)
     new_sentences = _sentences_of(new_session)
-    aligned, limited_blocks = align_with_limits(old_sentences, new_sentences)
+    if len(old_sentences) == len(new_sentences) and all(
+            a["norm_orig"] == b["norm_orig"] for a, b in zip(old_sentences, new_sentences)):
+        # 同一份底稿，即使有重复句或整段重写，也能按原件中的位置对应。
+        aligned = [{"old_index": i, "new_index": i} for i in range(len(old_sentences))]
+        limited_blocks = 0
+    else:
+        aligned, limited_blocks = align_with_limits(old_sentences, new_sentences)
     rows = []
     counts = {"same": 0, "modified": 0, "added": 0, "removed": 0}
     for item in aligned:
         old = old_sentences[item["old_index"]] if item["old_index"] is not None else None
         new = new_sentences[item["new_index"]] if item["new_index"] is not None else None
-        if old and new and item["type"] != "modified" and not _same_as_old(old, new):
-            # 配对成功但文字并不相同：按「修改」处理（由 _align 保证不会出现这种情况，这里只做兜底）。
-            item = dict(item, type="modified")
-        if old and new and item["type"] == "modified" and _same_as_old(old, new):
-            item = dict(item, type="same")
+        preserve = bool(import_preview and old and new and new["text"] == old["original_text"]
+                        and old["text"] != new["text"])
+        if old and new:
+            item = dict(item, type="same" if old["text"] == new["text"] else "modified")
         counts[item["type"]] += 1
         rows.append({
             "type": item["type"],
+            **({"preserve": True} if preserve else {}),
             "old": old and {"sentence_id": old["sentence_id"], "text": old["text"],
                             "original_text": old["original_text"]},
             "new": new and {"sentence_id": new["sentence_id"], "text": new["text"]},

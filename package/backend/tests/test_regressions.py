@@ -34,7 +34,7 @@ class WordTests(unittest.IsolatedAsyncioTestCase):
         doc.add_paragraph(self.sentence * count)
         path = Path(os.environ["DATA_DIR"]) / "sample.docx"
         doc.save(path)
-        return word.parse_docx_to_session(str(path), path.name, user_id=1)["session_id"]
+        return word.parse_docx_to_session(str(path), path.name, user_id=1, owner_key="test-owner")["session_id"]
 
     def test_only_selected_occurrence_is_exported(self):
         sid = self.make()
@@ -63,7 +63,7 @@ class WordTests(unittest.IsolatedAsyncioTestCase):
                 task = asyncio.create_task(word.process_word_session_full(sid))
                 await asyncio.wait_for(started.wait(), 3)
                 if delete:
-                    self.assertTrue(word.delete_session(sid, user_id=1))
+                    self.assertTrue(word.delete_session(sid, user_id=1, owner_key="test-owner"))
                 else:
                     word.apply_sentence_suggestion(sid, "p1_s0", selected_text="编辑。")
                 resume.set()

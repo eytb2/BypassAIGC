@@ -92,7 +92,8 @@ app = FastAPI(
 class ResponseCompression(GZipMiddleware):
     async def __call__(self, scope, receive, send):
         # 旧版 Starlette 的 GZip 会缓冲 SSE，导致增量内容无法及时到达。
-        if scope.get("path", "").endswith("/stream"):
+        path = scope.get("path", "")
+        if path.endswith("/stream") or path.startswith(("/api/word-opt/", "/api/word-docs/")):
             await self.app(scope, receive, send)
         else:
             await super().__call__(scope, receive, send)
@@ -146,6 +147,8 @@ async def startup_event():
     init_db()
     from app.services.word_opt_service import recover_interrupted_sessions
     recover_interrupted_sessions()
+    from app.services.word_docs_service import repair_registry
+    repair_registry()
     
     db = SessionLocal()
     try:

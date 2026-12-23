@@ -82,7 +82,7 @@ function computeTokenDiff(oldText, newText) {
 }
 
 // 安全跨节点文本包裹器（高精度匹配 Word runs 分片文本，优先复用避免全量重建）
-function wrapRangeInElement(parentEl, searchText, sentence, onSelect, isSweep = false) {
+function wrapRangeInElement(parentEl, searchText, sentence, onSelect, isSweep = false, offset = 0) {
   // 如果已存在该句子的 mark 标签，直接增量就地更新，杜绝 DOM 重构抖动
   const existingMark = parentEl.querySelector(`[data-sentence-id="${sentence.id}"]`);
   if (existingMark) {
@@ -98,7 +98,7 @@ function wrapRangeInElement(parentEl, searchText, sentence, onSelect, isSweep = 
   }
 
   const text = parentEl.textContent || '';
-  const startIdx = text.indexOf(searchText);
+  const startIdx = text.indexOf(searchText, offset);
   if (startIdx === -1) return false;
   const endIdx = startIdx + searchText.length;
 
@@ -124,7 +124,7 @@ function wrapRangeInElement(parentEl, searchText, sentence, onSelect, isSweep = 
     currentOffset = nextOffset;
   }
 
-  if (startNode && endNode) {
+  if (startNode && endNode && !startNode.parentElement?.closest('mark[data-sentence-id]')) {
     try {
       const range = document.createRange();
       range.setStart(startNode, startOffset);
@@ -444,7 +444,7 @@ const WordSessionDetailPageContent = () => {
     // 只有复制时选中的句子才会生成，其余句子只是点击查看，不会因此调用模型。
     // 需要时由用户点击「换一批」或「点击重新生成」。
     const hasExplicitTargets = session.regenerate_mode === 'explicit';
-    if (!hasExplicitTargets && session.status === 'completed' && sentence.needs_mod && (!sentence.suggestions || sentence.suggestions.length === 0)) {
+    if (!session.locked && !sentence.is_applied && !hasExplicitTargets && session.status === 'completed' && sentence.needs_mod && (!sentence.suggestions || sentence.suggestions.length === 0)) {
       handleGenerateSuggestions(sentence.id, false);
     }
   }, [selectedSentenceId, handleGenerateSuggestions]);
@@ -463,54 +463,38 @@ const WordSessionDetailPageContent = () => {
     const pElements = Array.from(container.querySelectorAll('p, .docx-standard-doc p'));
     if (pElements.length === 0) return;
 
-    currentSession.paragraphs.forEach(p => {
-      if (Array.isArray(p.sentences)) {
-        p.sentences.forEach(s => {
-          if (s.needs_mod) {
-            const keyText = (s.current_text || s.original_text || '').trim();
-            if (keyText.length >= 2) {
-              const isSweep = justAppliedIdRef.current === s.id;
-              let matched = false;
-
-              // 性能跃升：优先根据 p.index 在对应段落 DOM 中匹配
-              if (p.index !== undefined && pElements[p.index]) {
-                const targetP = pElements[p.index];
-                if (targetP.textContent && targetP.textContent.includes(keyText)) {
-                  matched = wrapRangeInElement(targetP, keyText, s, (sid, event) => {
-                    if (event?.shiftKey || selectingRef.current) {
-                      // 选段模式（或按住 Shift 点击）：勾选句子，不打开建议。
-                      setSelectedIds((ids) => (ids.includes(sid)
-                        ? ids.filter((id) => id !== sid) : [...ids, sid]));
-                      return;
-                    }
-                    setSelectedSentenceId(sid);
-                    setMobileTab('drawer');
-                  }, isSweep);
-                }
-              }
-
-              // 若段落偏移，降级遍历所有段落
-              if (!matched) {
-                for (const pEl of pElements) {
-                  if (pEl.textContent && pEl.textContent.includes(keyText)) {
-                    const success = wrapRangeInElement(pEl, keyText, s, (sid, event) => {
-                      if (event?.shiftKey || selectingRef.current) {
-                        setSelectedIds((ids) => (ids.includes(sid)
-                          ? ids.filter((id) => id !== sid) : [...ids, sid]));
-                        return;
-                      }
-                      setSelectedSentenceId(sid);
-                      setMobileTab('drawer');
-                    }, isSweep);
-                    if (success) break;
-                  }
-                }
-              }
-            }
-          }
-        });
+    const rendered = new Map(Array.from(container.querySelectorAll('mark[data-sentence-id]'),
+      (node) => [node.dataset.sentenceId, node.closest('p')]));
+    const select = (sid, event) => {
+      if (event?.shiftKey || selectingRef.current) {
+        setSelectedIds((ids) => ids.includes(sid) ? ids.filter((id) => id !== sid) : [...ids, sid]);
+      } else {
+        setSelectedSentenceId(sid);
+        setMobileTab('drawer');
+      }
+    };
+    currentSession.paragraphs.forEach((paragraph) => {
+      const sentences = paragraph.sentences || [];
+      const line = sentences.map((s) => s.current_text || s.original_text || '').join('');
+      let target = pElements[paragraph.index];
+      if (!target?.textContent.includes(line) && !sentences.some((s) => rendered.has(s.id))) {
+        target = pElements.find((el) => el.textContent.includes(line) && !el.querySelector('mark[data-sentence-id]')) || target;
+      }
+      let offset = Math.max(0, target?.textContent.indexOf(line) || 0);
+      for (const sentence of sentences) {
+        const text = sentence.current_text || sentence.original_text || '';
+        const key = text.trim();
+        // 采用旧句后原 DOM 中仍是上一步的文字，必须先按标记更新，不能按新文字查找。
+        const el = rendered.get(sentence.id) || target;
+        if (el && sentence.needs_mod && key) {
+          wrapRangeInElement(el, key, sentence, select, justAppliedIdRef.current === sentence.id, offset);
+        }
+        offset += text.length;
       }
     });
+    for (const id of selectedIdsRef.current) {
+      container.querySelector(`[data-sentence-id="${id}"]`)?.classList.add('docx-aigc-picked');
+    }
 
     // 重新应用活动句的脉冲高亮样式
     if (selectedSentenceIdRef.current) {
@@ -551,6 +535,7 @@ const WordSessionDetailPageContent = () => {
       setIsDocxRendering(true);
 
       const response = await wordOptAPI.getDocxBlob(sessionId);
+      if (!docxContainerRef.current) return;
       const buffer = response.data;
 
       docxContainerRef.current.innerHTML = '';
@@ -1412,6 +1397,8 @@ const WordSessionDetailPageContent = () => {
 
                 {/* 修改历史：前文、后文、方式、时间；可跨版本查看并采用旧句 */}
                 <SentenceHistoryPanel
+                  key={selectedSentenceData.sentence.id}
+                  locked={isLocked}
                   sessionId={sessionId}
                   sentenceId={selectedSentenceData.sentence.id}
                   revision={session.revision}

@@ -6,7 +6,7 @@ import DocumentVersionsPanel from './DocumentVersionsPanel';
 
 function formatTime(value) {
   if (!value) return '';
-  const date = new Date(value);
+  const date = new Date(/(Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value : value + 'Z');
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleString();
 }
 

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import toast from 'react-hot-toast';
 import { Check, ChevronDown, ChevronUp, Clock, History, Loader2, RotateCcw } from 'lucide-react';
 import { wordDocsAPI } from '../../api';
@@ -14,7 +14,7 @@ const METHOD_LABELS = {
 
 function formatTime(value) {
   if (!value) return '';
-  const date = new Date(value);
+  const date = new Date(/(Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value : value + 'Z');
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleString();
 }
 
@@ -30,7 +30,7 @@ function formatTime(value) {
  * - revision: 当前版本的修订号，用于防止覆盖其他操作的修改
  * - onChanged(session): 采用旧句后，用返回的会话更新页面
  */
-export default function SentenceHistoryPanel({ sessionId, sentenceId, revision, onChanged }) {
+export default function SentenceHistoryPanel({ sessionId, sentenceId, revision, locked, onChanged }) {
   const [scope, setScope] = useState('version');
   const [entries, setEntries] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -38,23 +38,22 @@ export default function SentenceHistoryPanel({ sessionId, sentenceId, revision, 
   const [busyId, setBusyId] = useState(null);
   const [error, setError] = useState('');
 
-  const load = useCallback(async () => {
-    if (!sentenceId) { setEntries([]); return undefined; }
+  useEffect(() => {
+    let active = true;
+    setEntries([]);
+    setError('');
+    if (!sentenceId) return;
     setLoading(true);
-    try {
-      const { data } = await wordDocsAPI.sentenceHistory(sessionId, sentenceId, scope);
-      setEntries(Array.isArray(data?.history) ? data.history : []);
-      setError('');
-    } catch (err) {
-      console.error('读取句子历史失败:', err);
-      setError(err.response?.data?.detail || '读取历史失败');
-    } finally {
-      setLoading(false);
-    }
-    return undefined;
-  }, [sessionId, sentenceId, scope]);
-
-  useEffect(() => { load(); }, [load]);
+    wordDocsAPI.sentenceHistory(sessionId, sentenceId, scope)
+      .then(({ data }) => {
+        if (active) setEntries(Array.isArray(data?.history) ? data.history : []);
+      })
+      .catch((err) => {
+        if (active) setError(err.response?.data?.detail || '读取历史失败');
+      })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [sessionId, sentenceId, scope, revision]);
 
   const adopt = async (entry) => {
     setBusyId(entry.id);
@@ -114,8 +113,8 @@ export default function SentenceHistoryPanel({ sessionId, sentenceId, revision, 
                       <span className="rounded bg-blue-50 px-1.5 py-0.5 font-medium text-ios-blue">
                         {METHOD_LABELS[entry.method] || entry.method}
                       </span>
-                      {entry.session_id && entry.session_id !== sessionId && (
-                        <span className="rounded bg-gray-200/70 px-1.5 py-0.5">其他版本</span>
+                      {entry.version_number && (
+                        <span className="rounded bg-gray-200/70 px-1.5 py-0.5">第 {entry.version_number} 版</span>
                       )}
                     </span>
                     <span className="flex items-center gap-1">
@@ -125,7 +124,7 @@ export default function SentenceHistoryPanel({ sessionId, sentenceId, revision, 
                   <p className="text-[12px] leading-relaxed text-gray-500 line-through decoration-gray-300">{entry.before}</p>
                   <p className="mt-0.5 text-[13px] leading-relaxed text-gray-900">{entry.after}</p>
                   <div className="mt-1.5 flex justify-end">
-                    <button type="button" disabled={busyId === entry.id} onClick={() => adopt(entry)}
+                    <button type="button" disabled={locked || Boolean(busyId)} title={locked ? "已定稿，请复制为新草稿后再采用" : undefined} onClick={() => adopt(entry)}
                       className="flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] font-medium text-ios-blue hover:bg-blue-50 disabled:opacity-50">
                       {busyId === entry.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         : entry.method === 'restore' ? <RotateCcw className="h-3.5 w-3.5" /> : <Check className="h-3.5 w-3.5" />}

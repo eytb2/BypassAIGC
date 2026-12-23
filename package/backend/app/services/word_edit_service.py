@@ -41,14 +41,9 @@ def _history_path(session_id: str) -> str:
 def _append_history(session_id: str, entry: Dict) -> None:
     """追加一条历史。调用方持有会话锁，单行一次性写入并 flush。"""
     path = _history_path(session_id)
-    if not os.path.isdir(os.path.dirname(path)):
-        return
-    try:
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
-            handle.flush()
-    except OSError:
-        pass
+    # 写入失败必须中止当前编辑，不能让客户端误以为历史已保存。
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
 def record_history(session_id: str, sentence_id: str, before: str, after: str,

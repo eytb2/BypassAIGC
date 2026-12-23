@@ -24,12 +24,12 @@ const LEVEL_TEXT = {
 const INDEPENDENT = 'independent';
 
 function percent(score) {
-  return `${Math.round((score || 0) * 100)}%`;
+  return score >= 1 ? '100%' : `${Math.min(99.99, Math.round((score || 0) * 10000) / 100)}%`;
 }
 
 function formatTime(value) {
   if (!value) return '';
-  const date = new Date(value);
+  const date = new Date(/(Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value : value + 'Z');
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleString();
 }
 
@@ -138,7 +138,7 @@ export default function UploadConfirmDialog({ sessionId, precheck, filename, doc
       onConfirm({ documentId: null, parentSessionId: null });
       return;
     }
-    const latest = selectedDocument?.versions?.slice(-1)?.[0]?.session_id || selected?.best?.session_id || null;
+    const latest = selected?.best?.session_id || selectedDocument?.versions?.slice(-1)?.[0]?.session_id || null;
     onConfirm({ documentId: choice, parentSessionId: latest });
   };
 
@@ -235,7 +235,7 @@ export default function UploadConfirmDialog({ sessionId, precheck, filename, doc
                               <p className="mb-1.5 text-[12px] text-gray-600">
                                 相对「{best.original_filename}」：新增 {diff.counts?.added ?? 0} · 删除 {diff.counts?.removed ?? 0} · 修改 {diff.counts?.modified ?? 0}
                               </p>
-                              {diff.limitedBlocks > 0 && (
+                              {diff.limited_blocks > 0 && (
                                 <p className="mb-1.5 text-[12px] text-amber-700">
                                   其中有一处大范围改写，无法逐句对应，按「整段删除 + 整段新增」显示。
                                 </p>

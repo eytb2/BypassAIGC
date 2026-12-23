@@ -16,7 +16,7 @@ from typing import Dict, List, Optional
 
 from app.services import word_fingerprint as fp
 from app.services.word_locks import InvalidIdentifier, document_lock, lock_for, valid_document_id
-from app.services.word_identity import session_owned_by_identity, stamp_session
+from app.services.word_identity import session_owned_by_identity, current_owner_key
 
 DOCS_ROOT = os.path.join(os.environ.get("DATA_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "data"),
@@ -94,45 +94,30 @@ def _read_doc(user_id: int, document_id: str) -> Optional[Dict]:
 
 
 def document_belongs_to(doc: Dict, user_id: int, owner_key: Optional[str]) -> bool:
-    """文档登记是否属于当前账号。
-
-    登记文件与它登记的会话一样带有账号身份指纹；没有指纹的旧登记按它登记的会话来判断
-    （会话带有指纹，或可以按旧数据规则确认），因此不需要迁移旧登记文件。
-    owner_key 为 None（无法得知调用账号的指纹）时保持原有行为：按归属 ID 判断。
-    """
-    if owner_key is None:
-        return True
-    stored = doc.get("owner_key")
-    if stored:
-        return stored == owner_key
-    from app.services.word_opt_service import get_session
+    """登记及各实际存在的版本必须属于同一账号，拒绝身份不明的旧登记。"""
+    if not owner_key or doc.get("user_id") != user_id:
+        return False
+    if doc.get("owner_key") and doc["owner_key"] != owner_key:
+        return False
+    from app.services.word_opt_service import session_summary
+    verified = False
     for version in doc.get("versions", []):
-        session = get_session(version.get("session_id") or "")
-        if session is None:
+        summary = session_summary(version.get("session_id"))
+        if summary is None:
             continue
-        return session_owned_by_identity(session, user_id, owner_key)
-    # 登记里已经没有任何会话：没有可核对的内容，不展示为文档（调用方会跳过空文档）。
-    return False
+        if not session_owned_by_identity(summary, user_id, owner_key):
+            return False
+        verified = True
+    return verified
 
 
 def registry_guard(user_id: int, *document_ids: Optional[str]):
-    """文档登记的统一加锁入口。
-
-    - 新建文档或跨文档移动版本时取「用户登记锁」，保证查重与新建、移动整体原子化；
-    - 只操作单个已知文档时取该文档锁；
-    返回上下文管理器。调用方在其内部再按需取会话锁（顺序固定为登记锁 → 会话锁）。
-    """
+    """按账号、文档、会话顺序加锁，防止登记和移动同时修改同一索引。"""
     from contextlib import ExitStack
-    from app.services.word_locks import document_lock
-    ids = sorted({d for d in document_ids if d})
     stack = ExitStack()
-    if len(ids) <= 1:
-        # 只涉及一个文档（或尚未归属文档）：用该文档锁；没有文档时用用户锁串行化新建。
-        stack.enter_context(document_lock(ids[0] if ids else "user:" + str(int(user_id))))
-    else:
-        # 跨文档移动：同时持有两把文档锁，按 id 排序避免死锁。
-        for document_id in ids:
-            stack.enter_context(document_lock(document_id))
+    stack.enter_context(lock_for(("registry", int(user_id))))
+    for document_id in sorted({d for d in document_ids if d}):
+        stack.enter_context(document_lock(document_id))
     return stack
 
 
@@ -144,7 +129,10 @@ def _register(session: Dict, user_id: int, document_id: Optional[str] = None,
     session["document_id"] = document_id
     session.setdefault("original_filename", session.get("filename"))
     doc = _read_doc(user_id, document_id)
-    is_new = doc is None
+    if doc and session.get("owner_key") and not document_belongs_to(doc, user_id, session["owner_key"]):
+        raise LookupError("目标文档不存在")
+    if doc and session.get("owner_key"):
+        doc["owner_key"] = session["owner_key"]
     if doc is None:
         doc = {
             "document_id": document_id,
@@ -159,14 +147,8 @@ def _register(session: Dict, user_id: int, document_id: Optional[str] = None,
     versions = doc["versions"]
     versions.sort(key=lambda v: v.get("order", 0))
     if not any(v["session_id"] == session["session_id"] for v in versions):
-        # 新版本追加到末尾；指定父版本时插到父版本之后，其后版本顺序顺延。
-        position = len(versions)
-        if parent_session_id:
-            for idx, v in enumerate(versions):
-                if v["session_id"] == parent_session_id:
-                    position = idx + 1
-                    break
-        versions.insert(position, {
+        # 派生关系只由父版本记录，分支复制不能改变之前的版本顺序。
+        versions.append({
             "session_id": session["session_id"],
             "parent_session_id": parent_session_id,
             "kind": kind,
@@ -273,9 +255,17 @@ def _adopt_legacy(user_id: int, owner_key: Optional[str] = None) -> None:
                 session = get_session(sid)
                 if not session or session.get("document_id"):
                     continue
+                if not session_owned_by_identity(session, user_id, owner_key):
+                    continue
+                session["owner_key"] = owner_key
                 fingerprint = _fingerprint_of(sid) or {}
                 document_id = by_sha.get(fingerprint.get("sha256") or "")
-                _register(session, user_id, document_id=document_id)
+                if document_id:
+                    parent = _read_doc(user_id, document_id)["versions"][-1]["session_id"]
+                    _align_link(session, parent)
+                else:
+                    parent = None
+                _register(session, user_id, document_id=document_id, parent_session_id=parent)
                 if fingerprint.get("sha256"):
                     by_sha.setdefault(fingerprint["sha256"], session["document_id"])
                 save_session(session)
@@ -299,7 +289,7 @@ def list_documents(user_id: int, owner_key: Optional[str] = None) -> List[Dict]:
             versions = []
             for version in sorted(doc["versions"], key=lambda v: v.get("order", 0)):
                 meta = session_meta(version["session_id"])
-                if meta is None:
+                if not meta or meta["document_id"] != doc["document_id"]:
                     continue
                 meta["parent_session_id"] = version.get("parent_session_id")
                 meta["kind"] = version.get("kind", "upload")
@@ -340,6 +330,9 @@ def repair_registry(user_id: Optional[int] = None) -> Dict:
     from app.services.word_opt_service import get_session, save_session, list_sessions
     from app.services.word_locks import session_lock
     for owner in user_ids:
+        key = current_owner_key(owner)
+        if not key:
+            continue
         with registry_guard(owner):
             registered: Dict[str, str] = {}
             try:
@@ -354,7 +347,7 @@ def repair_registry(user_id: Optional[int] = None) -> Dict:
                     doc = _read_doc(owner, document_id)
                 except InvalidIdentifier:
                     continue
-                if not doc:
+                if not doc or doc.get("user_id") != owner or doc.get("owner_key") not in (None, key):
                     continue
                 changed = False
                 versions, seen = [], set()
@@ -379,6 +372,14 @@ def repair_registry(user_id: Optional[int] = None) -> Dict:
                         report["removed_dangling"] += 1
                         changed = True
                         continue
+                    if not session_owned_by_identity(session, owner, key):
+                        # 不认领归属存疑的文件，也不删除其原登记。
+                        versions.append(version)
+                        seen.add(session_id)
+                        continue
+                    if session_id in registered or session.get("pending_link"):
+                        changed = True
+                        continue
                     seen.add(session_id)
                     registered[session_id] = document_id
                     versions.append(version)
@@ -401,7 +402,7 @@ def repair_registry(user_id: Optional[int] = None) -> Dict:
                 if changed:
                     _write_doc(owner, document_id, doc)
             # 会话自己记录的 document_id 必须与登记一致。
-            for summary in list_sessions(user_id=owner, is_admin=False):
+            for summary in list_sessions(user_id=owner, is_admin=False, owner_key=key):
                 session_id = summary.get("session_id")
                 if not session_id or session_id in registered:
                     continue
@@ -437,7 +438,7 @@ def rename_document(user_id: int, document_id: str, name: str, owner_key: Option
     clean = valid_name(name)
     if not clean:
         raise ValueError("文档名称不能为空、不能超过 120 字且不能包含斜杠或控制字符")
-    with document_lock(document_id):
+    with registry_guard(user_id, document_id):
         doc = _read_doc(user_id, document_id)
         if not doc or not document_belongs_to(doc, user_id, owner_key):
             raise LookupError("文档不存在")
@@ -470,6 +471,9 @@ def _unlink(session: Dict, user_id: int) -> None:
                 except OSError:
                     pass
     session.pop("document_id", None)
+    session.pop("linked_from", None)
+    session.pop("forked_from", None)
+    session.pop("imported_from", None)
     save_session(session)
 
 
@@ -500,6 +504,21 @@ def would_cycle(doc: Dict, session_id: str, parent_session_id: Optional[str]) ->
     return False
 
 
+def _align_link(session, parent_id):
+    """显式关联保留上传的正文，只记录可对齐的句子，不按位置猜测。"""
+    from app.services.word_compare_service import compare_sessions
+    from app.services.word_import_service import _write_links
+    from app.services.word_opt_service import get_session
+    session.pop("linked_from", None)
+    if not parent_id:
+        return
+    parent = get_session(parent_id)
+    if not parent or not session_owned_by_identity(parent, session["user_id"], session.get("owner_key")):
+        raise LookupError("父版本不存在")
+    _write_links(session["session_id"], compare_sessions(parent, session))
+    session["linked_from"] = parent_id
+
+
 def link_session(user_id: int, session_id: str, document_id: str,
                  parent_session_id: Optional[str] = None) -> Dict:
     """把会话移动到目标文档（从原文档移出，成为目标文档的新版本）。
@@ -520,8 +539,12 @@ def link_session(user_id: int, session_id: str, document_id: str,
             session = get_session(session_id)
             if not session:
                 raise LookupError("会话不存在")
+            key = current_owner_key(user_id, session)
+            if not key or session.get("pending_link"):
+                raise LookupError("请先确认上传")
+            session["owner_key"] = key
             target = _read_doc(user_id, document_id)
-            if not target:
+            if not target or not document_belongs_to(target, user_id, key):
                 raise LookupError("目标文档不存在")
             if parent_session_id and not any(
                     v["session_id"] == parent_session_id for v in target["versions"]):
@@ -530,6 +553,7 @@ def link_session(user_id: int, session_id: str, document_id: str,
                 raise ValueError("父版本不能是它自己或它的后续版本")
             if session.get("document_id") != document_id:
                 _unlink(session, user_id)
+                _align_link(session, parent_session_id)
                 _register(session, user_id, document_id=document_id,
                           parent_session_id=parent_session_id, kind="linked")
             else:
@@ -559,15 +583,15 @@ def unlink_session(user_id: int, session_id: str, owner_key: Optional[str] = Non
     if not source_document_id:
         raise ValueError("该版本尚未关联任何文档")
     # 解除后会成为独立的新文档，因此同时持有源文档锁与所有者的登记锁（顺序固定）。
-    with document_lock(source_document_id):
-        with registry_guard(user_id):
-            with session_lock(session_id):
-                session = get_session(session_id)
-                if not session:
-                    raise LookupError("会话不存在")
-                _unlink(session, user_id)
-                _register(session, user_id, document_id=None, kind="unlinked")
-                save_session(session)
+    with registry_guard(user_id, source_document_id):
+        with session_lock(session_id):
+            session = get_session(session_id)
+            if not session or not session_owned_by_identity(session, user_id, owner_key):
+                raise LookupError("会话不存在")
+            session["owner_key"] = owner_key
+            _unlink(session, user_id)
+            _register(session, user_id, document_id=None, kind="unlinked")
+            save_session(session)
     return _read_doc(user_id, session["document_id"])
 
 def classify(score: float) -> str:
@@ -643,23 +667,34 @@ def attach_session(user_id: int, session_id: str, document_id: Optional[str] = N
             session = get_session(session_id)
             if not session:
                 raise LookupError("会话不存在")
+            key = current_owner_key(user_id, session)
+            if not key:
+                raise LookupError("会话不存在")
+            session["owner_key"] = key
             current = session.get("document_id")
             if current:
                 if document_id is None or current == document_id:
-                    return _read_doc(owner_id, current)
+                    existing = _read_doc(owner_id, current)
+                    if not existing or not document_belongs_to(existing, owner_id, key):
+                        raise LookupError("目标文档不存在")
+                    return existing
                 raise ValueError("该版本已关联到其他文档，如需调整请使用移动关联")
             if document_id:
                 target = _read_doc(owner_id, document_id)
-                if not target:
+                if not target or not document_belongs_to(target, owner_id, key):
                     raise LookupError("目标文档不存在")
                 if parent_session_id and not any(
                         v["session_id"] == parent_session_id for v in target["versions"]):
                     raise ValueError("父版本不属于目标文档")
                 if would_cycle(target, session_id, parent_session_id):
                     raise ValueError("父版本不能是它自己或它的后续版本")
+            if parent_session_id and not document_id:
+                raise ValueError("请指定父版本所属文档")
+            _align_link(session, parent_session_id)
             _register(session, owner_id, document_id=document_id,
                       parent_session_id=parent_session_id, kind="upload")
             session.pop("pending_link", None)
+            session.pop("needs_link_confirm", None)
             save_session(session)
     return _read_doc(owner_id, session["document_id"])
 

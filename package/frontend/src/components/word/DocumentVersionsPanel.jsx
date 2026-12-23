@@ -8,7 +8,7 @@ import { wordDocsAPI } from '../../api';
 
 function formatTime(value) {
   if (!value) return '';
-  const date = new Date(value);
+  const date = new Date(/(Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value : value + 'Z');
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleString();
 }
 
@@ -107,8 +107,9 @@ export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, 
       return;
     }
     await run(forkFor, async () => {
-      await wordDocsAPI.forkSession(forkFor, forkScope);
-    }, '已复制为新草稿，正在重新生成建议');
+      const { data } = await wordDocsAPI.forkSession(forkFor, forkScope);
+      onOpen?.(data.session_id);
+    }, '已复制为新草稿');
     setForkFor(null);
   };
 
@@ -118,13 +119,14 @@ export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, 
     const version = versions.find((item) => item.session_id === moveFor);
     if (!version || !moveTarget) return;
     await run(moveFor, async () => {
-      await wordDocsAPI.moveSession(moveFor, moveTarget);
+      const target = otherDocuments.find((item) => item.document_id === moveTarget);
+      await wordDocsAPI.moveSession(moveFor, moveTarget, target?.versions?.at(-1)?.session_id);
     }, '已调整关联');
     setMoveFor(null);
   };
 
   const toggleLock = (version) => run(version.session_id, async () => {
-    await wordDocsAPI.setLocked(version.session_id, !version.locked);
+    await wordDocsAPI.setLocked(version.session_id, !version.locked, version.revision);
   }, version.locked ? '已解除定稿锁定' : '已定稿锁定');
 
   const unlink = (version) => run(version.session_id, async () => {
@@ -169,6 +171,7 @@ export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, 
         <ul className="space-y-1.5 px-3 pb-3">
           {versions.map((version, index) => {
             const busy = busyId === version.session_id;
+            const parentIndex = versions.findIndex((item) => item.session_id === version.parent_session_id);
             const isLatest = index === versions.length - 1;
             return (
               <li key={version.session_id}
@@ -201,8 +204,8 @@ export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, 
                 <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-5 text-[11px] text-gray-500">
                   <span>上传名：{version.original_filename}</span>
                   <span>{formatTime(version.created_at)}</span>
-                  {version.forked_from && <span>复制自其他版本</span>}
-                  <span>已改 {version.modified_count || 0} / {version.need_mod_count || 0}</span>
+                  {parentIndex >= 0 && <span>源自第 {parentIndex + 1} 版</span>}
+                  <span>已改 {version.modified_count || 0} 句</span>
                   {version.check_rate !== null && version.check_rate !== undefined && <span>查重 {formatRate(version.check_rate)}</span>}
                   {version.aigc_rate !== null && version.aigc_rate !== undefined && <span>AIGC {formatRate(version.aigc_rate)}</span>}
                   {version.review_marks?.length > 0 && <span>复查 {version.review_marks.length} 处</span>}

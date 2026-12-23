@@ -25,12 +25,17 @@ def _session(session_id: str) -> Optional[Dict]:
         return None
 
 
+def _identity(session):
+    from app.services.word_identity import current_owner_key
+    return session.get("owner_key") or current_owner_key(session.get("user_id"), session)
+
+
 def _same_document(a: Optional[Dict], b: Optional[Dict]) -> bool:
     """两个版本是否属于同一位所有者的同一份文档。"""
     if not a or not b:
         return False
     return bool(a.get("document_id")) and a.get("document_id") == b.get("document_id") and \
-        a.get("user_id") == b.get("user_id")
+        a.get("user_id") == b.get("user_id") and _identity(a) == _identity(b) and bool(_identity(a))
 
 
 def _links(session_id: str) -> Dict[str, str]:
@@ -62,7 +67,7 @@ class _DocumentIndex:
             self.sessions[session_id] = session
             if not session:
                 continue
-            source = session.get("imported_from")
+            source = session.get("linked_from") or session.get("imported_from")
             if source:
                 self.links[session_id] = _links(session_id)
                 self.import_children.setdefault(source, []).append(session_id)
@@ -112,7 +117,7 @@ def related_sentences(session_id: str, sentence_id: str) -> List[Tuple[str, str]
         if (current_id, current_sentence) != (session_id, sentence_id):
             result.append((current_id, current_sentence))
         # 向来源方向：导入的来源版本，或复制所基于的版本。
-        source_id = session.get("imported_from")
+        source_id = session.get("linked_from") or session.get("imported_from")
         if source_id:
             old_id = index.links.get(current_id, {}).get(current_sentence)
             if old_id:

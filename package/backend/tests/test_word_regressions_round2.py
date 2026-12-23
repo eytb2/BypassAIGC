@@ -290,6 +290,56 @@ class LegacySessionTests(unittest.TestCase):
         legacy.pop("owner_key", None)
         word.save_session(legacy)
 
+    def test_unstamped_legacy_is_inaccessible_after_id_reuse(self):
+        sid = self.session["session_id"]
+        with SessionLocal() as db:
+            user = db.get(User, self.user_id)
+            user.created_at = datetime.utcnow() + timedelta(days=1)
+            db.commit()
+        self.api.get(f"/api/word-opt/session/{sid}", self.key, expect=404)
+        self.assertEqual(self.api.get("/api/word-opt/sessions", self.key), [])
+        self.assertEqual(self.api.get("/api/word-docs/documents", self.key), [])
+        res = self.api.client.post("/api/word-opt/upload", data={"card_key_f": self.key, "precheck": "1"},
+                                   files={"file": ("副本.docx", build_docx(BODY), DOCX_MIME)})
+        self.assertEqual(res.json()["precheck"]["candidates"], [])
+        self.assertEqual(self.api.client.delete(f"/api/word-opt/session/{sid}",
+                         params={"card_key": self.key}).status_code, 404)
+        self.assertIsNotNone(word.get_session(sid))
+
+    def test_unverifiable_legacy_is_not_claimed(self):
+        sid = self.session["session_id"]
+        legacy = word.get_session(sid)
+        legacy.pop("created_at")
+        word.save_session(legacy)
+        self.assertEqual(self.api.get("/api/word-docs/documents", self.key), [])
+        self.api.get(f"/api/word-opt/session/{sid}", self.key, expect=404)
+        self.assertIsNone(word.get_session(sid).get("document_id"))
+
+    def test_legacy_admin_display_label_is_not_an_email(self):
+        sid = self.session["session_id"]
+        legacy = word.get_session(sid)
+        legacy["user_email"] = "管理员自建"
+        word.save_session(legacy)
+        with SessionLocal() as db:
+            user = db.get(User, self.user_id)
+            user.email = None
+            db.commit()
+            self.assertEqual(self.api.get("/api/word-docs/documents", self.key), [])
+            user.is_admin = True
+            db.commit()
+        docs = self.api.get("/api/word-docs/documents", self.key)
+        self.assertEqual(docs[0]["versions"][0]["session_id"], sid)
+
+    def test_direct_import_without_targets_is_complete(self):
+        sid = self.session["session_id"]
+        upload = self.api.upload(self.key, "外部.docx", build_docx("今天下雨了。"))
+        draft = self.api.post("/api/word-docs/import", self.key,
+                              {"source_session_id": sid, "upload_session_id": upload})["session"]
+        self.assertEqual((draft["total_to_process"], draft["status"], draft["progress"]), (0, "completed", 100))
+        self.assertTrue(draft["owner_key"])
+        self.assertEqual(draft["document_id"], word.get_session(sid)["document_id"])
+        self.assertIsNone(word.get_session(upload))
+
     def test_fork_and_import_ensure_the_parent_is_registered(self):
         session_id = self.session["session_id"]
         self.assertIsNone(word.get_session(session_id).get("document_id"))
@@ -338,6 +388,47 @@ class HistoryChainTests(unittest.TestCase):
     def own(history):
         return [h for h in history if not h.get("session_id")]
 
+    def test_linked_copies_and_exports_retain_history_and_order(self):
+        doc_id = word.get_session(self.v1)["document_id"]
+        exported = self.api.client.get(f"/api/word-opt/session/{self.v1}/export",
+                                       params={"card_key": self.key}).content
+        ids = [self.v1]
+        for content in [build_docx(self.S1, self.S2), exported]:
+            new = self.api.upload(self.key, "毕业论文（1）.docx", content)
+            ids.append(new)
+            doc = self.api.post(f"/api/word-docs/session/{new}/link", self.key,
+                                {"document_id": doc_id, "parent_session_id": self.v1})["document"]
+            self.assertEqual([v["session_id"] for v in doc["versions"]], ids)
+            history = self.history(new, "p1_s0")
+            self.assertEqual([(h["session_id"], h["version_number"]) for h in history],
+                             [(sid, i) for i, sid in enumerate(ids[:-1], 1)])
+            self.api.post(f"/api/word-docs/session/{new}/sentence/adopt-old", self.key,
+                          {"sentence_id": "p1_s0", "text": "本次采用了新的说法。"})
+            self.assertTrue(any(h.get("session_id") == new for h in self.history(self.v1, "p1_s0")))
+        self.api.post(f"/api/word-docs/session/{new}/unlink", self.key)
+        self.assertFalse(any(h.get("session_id") == new for h in self.history(self.v1, "p1_s0")))
+
+    def test_import_preview_distinguishes_preservation_from_restoring(self):
+        upload = self.api.upload(self.key, "原句.docx", build_docx(self.S1, self.S2))
+        path = f"/api/word-docs/session/{upload}/compare"
+        preview = self.api.get(path, self.key, other=self.v1, import_preview=True)
+        self.assertTrue(preview["rows"][1]["preserve"])
+        normal = self.api.get(path, self.key, other=self.v1)
+        self.assertEqual(normal["counts"]["modified"], 1)
+        self.assertNotIn("preserve", normal["rows"][1])
+        new = self.api.post("/api/word-docs/import", self.key,
+                            {"source_session_id": self.v1, "upload_session_id": upload})["session"]
+        for before, after in [(self.v1, new["session_id"]), (new["session_id"], self.v1)]:
+            diff = self.api.get(f"/api/word-docs/session/{after}/compare", self.key, other=before)
+            self.assertEqual(diff["counts"]["modified"], 0)
+
+    def test_branch_from_first_version_appends_after_existing_draft(self):
+        drafts = [self.api.post(f"/api/word-docs/session/{self.v1}/fork", self.key,
+                                {"scope": "review"})["session_id"] for _ in range(2)]
+        versions = self.api.get("/api/word-docs/documents", self.key)[0]["versions"]
+        self.assertEqual([v["session_id"] for v in versions], [self.v1, *drafts])
+        self.assertEqual([v["parent_session_id"] for v in versions[1:]], [self.v1, self.v1])
+
     def test_history_is_chained_both_ways_across_import_and_fork(self):
         # v2 is copied from v1 and gets no edit of its own.
         v2 = self.api.post(f"/api/word-docs/session/{self.v1}/fork", self.key,
@@ -361,9 +452,9 @@ class HistoryChainTests(unittest.TestCase):
         self.assertTrue(any(h.get("session_id") == self.v1 and h["after"] == "在 v1 里手动改写的句子。" for h in newest),
                         "v2 没有自己的修改，v1 的修改仍要沿复制关系到达 v3")
         self.assertFalse(any(h.get("session_id") == v2 for h in newest), "v2 没有自己的修改，不应出现它的条目")
-        # The external change is recorded in the new version itself, with the original wording as the "before" text.
+        # The external change is recorded in the new version itself, with the previous version as the "before" text.
         own_import = [h for h in self.own(newest) if h["method"] == "import"]
-        self.assertEqual([(h["before"], h["after"]) for h in own_import], [(self.S1, self.EXTERNAL)])
+        self.assertEqual([(h["before"], h["after"]) for h in own_import], [("在 v1 里手动改写的句子。", self.EXTERNAL)])
 
         # A sentence in a different position never shows this history.
         other = self.history(v3, "p3_s0")

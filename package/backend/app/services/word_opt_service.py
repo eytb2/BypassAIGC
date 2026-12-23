@@ -14,7 +14,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from app.config import settings
 from app.services.ai_service import AIService, remove_thinking_tags
 from app.services.word_locks import InvalidIdentifier, valid_session_id
-from app.services.word_identity import session_owned_by_identity, stamp_session
+from app.services.word_identity import session_owned_by_identity
 
 
 DATA_DIR = os.path.join(
@@ -306,6 +306,7 @@ def parse_docx_to_session(
     user_id: Optional[int] = None,
     user_email: Optional[str] = None,
     owner_key: Optional[str] = None,
+    persist: bool = True,
 ) -> Dict[str, Any]:
     """读取 docx 并构建文档的结构化 AST / Session 数据"""
     session_id = str(uuid.uuid4())
@@ -390,7 +391,8 @@ def parse_docx_to_session(
         "paragraphs": paragraphs
     }
 
-    save_session(session_data)
+    if persist:
+        save_session(session_data)
     return session_data
 
 
@@ -539,33 +541,33 @@ def list_sessions(
             logging.exception("读取 Word 会话摘要失败")
             continue
 
-    sessions.sort(key=lambda x: x["created_at"], reverse=True)
+    sessions.sort(key=lambda x: x.get("created_at") or "", reverse=True)
     return sessions
 
 
 def delete_session(session_id: str, user_id: Optional[int] = None, is_admin: bool = False,
-                   owner_key: Optional[str] = None) -> bool:
+                   owner_key: Optional[str] = None, *, pending_only: bool = False) -> bool:
     """删除会话目录及文件（带权限校验）。
 
     owner_key 是调用账号的身份指纹；带有指纹的会话必须与它一致才能删除。
     """
-    session = get_session(session_id)
-    if not session:
+    import shutil
+    from app.services.word_docs_service import registry_guard, remove_registration
+    from app.services.word_locks import session_lock
+    snapshot = get_session(session_id)
+    if not snapshot:
         return False
-    if not is_admin and user_id is not None:
-        if not session_owned_by_identity(session, user_id, owner_key):
+    with registry_guard(snapshot.get("user_id") or 0, snapshot.get("document_id")), session_lock(session_id):
+        session = get_session(session_id)
+        if not session or session.get("document_id") != snapshot.get("document_id"):
             return False
-
-    # 先校验会话 id，再读取内容与权限，最后才删除目录。
-    session_dir = session_path(session_id)
-    if os.path.exists(session_dir):
-        import shutil
-        from app.services.word_docs_service import remove_registration
-        # 先移出文档登记再删除目录，避免登记里留下指向已删除会话的版本。
+        if not is_admin and not session_owned_by_identity(session, user_id, owner_key):
+            return False
+        if pending_only and (not session.get("pending_link") or session.get("document_id")):
+            return False
+        shutil.rmtree(session_path(session_id))
         remove_registration(session, user_id, is_admin, owner_key=owner_key)
-        shutil.rmtree(session_dir, ignore_errors=True)
         return True
-    return False
 
 
 def recover_interrupted_sessions():
@@ -617,7 +619,9 @@ def _history_for(session_id: str, sentence_id: str, session=None):
         history = read_history(session_id, sentence_id)
         parent_id = (session or {}).get("forked_from")
         if not history and parent_id:
-            history = read_history(parent_id, sentence_id)
+            from app.services.word_relations import _same_document
+            if _same_document(session, session_summary(parent_id)):
+                history = read_history(parent_id, sentence_id)
         return history
     except Exception:
         return []
@@ -684,8 +688,9 @@ def _parent_note(session):
     parent_id = (session or {}).get("forked_from")
     if not parent_id or session.get("note"):
         return ""
-    parent = get_session(parent_id)
-    return (parent or {}).get("note") or ""
+    from app.services.word_relations import _same_document
+    parent = session_summary(parent_id)
+    return (parent.get("note") or "") if _same_document(session, parent) else ""
 
 
 
@@ -723,6 +728,8 @@ def _pending_count(session) -> int:
 async def process_word_session_full(session_id: str):
     session = get_session(session_id)
     if not session:
+        return
+    if session.get("pending_link") or session.get("locked"):
         return
     targets = _sentence_targets(session)
     total = max(len(targets), session.get("need_mod_count", 0) or 0)

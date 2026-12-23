@@ -365,8 +365,8 @@ export const wordDocsAPI = {
       { sentence_id: sentenceId, text, expect_revision: expectRevision }),
 
   // 任意两个版本的逐句对比（增删改）
-  compareVersions: (sessionId, otherSessionId) =>
-    api.get(`/word-docs/session/${sessionId}/compare`, { params: { other: otherSessionId }, timeout: 30000 }),
+  compareVersions: (sessionId, otherSessionId, importPreview = false) =>
+    api.get(`/word-docs/session/${sessionId}/compare`, { params: { other: otherSessionId, import_preview: importPreview }, timeout: 30000 }),
 
   // 外部导入：外部文档先通过预检上传得到临时会话，再登记为同一文档下的新版本
   importDocument: (sourceSessionId, uploadSessionId, note = null) =>
