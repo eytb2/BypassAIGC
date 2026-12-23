@@ -818,6 +818,7 @@ async def generate_3_suggestions(
     mode: str = "paper_polish_enhance",
     edited_before: bool = False,
     revision_notes: str = "",
+    fragment: bool = False,
 ) -> Dict[str, Any]:
     """调用大模型为目标语句生成 3 条不同策略的高质量改写建议（按选择模式定制）。
 
@@ -837,6 +838,12 @@ async def generate_3_suggestions(
 
     mode_cfg = MODE_CONFIGS.get(mode, MODE_CONFIGS["paper_polish_enhance"])
     system_prompt = mode_cfg["system_prompt"]
+
+    if fragment:
+        system_prompt += (
+            "\n【片段改写】待修改语句是用户精确选中的片段，可能只包含几个字。"
+            "每个方案的 text 仅写替换片段，不要补全整句，不要重复选区前后的文字或标点。"
+        )
 
     if edited_before or revision_notes:
         system_prompt += (
@@ -947,7 +954,19 @@ def export_modified_docx(session_id: str) -> io.BytesIO:
         for sentence in p_data["sentences"]:
             original = sentence["original_text"]
             if sentence.get("is_applied") and sentence["current_text"] != original:
-                edits.append((offset, original, sentence["current_text"]))
+                # 段内句子倒序处理，但同一句的多次划选须按保存时间正序重放。
+                steps = []
+                current = original
+                for change in sentence.get("fragment_edits", []):
+                    start, old, new = change["start"], change["text"], change["replacement"]
+                    if current[start:start + len(old)] != old:
+                        break
+                    steps.append((offset + start, old, new))
+                    current = current[:start] + new + current[start + len(old):]
+                if current == sentence["current_text"]:
+                    edits.extend(reversed(steps))
+                else:
+                    edits.append((offset, original, sentence["current_text"]))
             offset += len(original)
         if not edits:
             continue

@@ -122,6 +122,13 @@ def find_sentence(session: Dict, sentence_id: str):
     return None
 
 
+def mark_manual_target(session: Dict, sentence: Dict) -> None:
+    """让原本未标红的句子进入导航和统计，不改变自动检测规则。"""
+    if not sentence.get("needs_mod"):
+        sentence.update(needs_mod=True, manual_target=True)
+        session["need_mod_count"] = session.get("need_mod_count", 0) + 1
+
+
 def set_sentence_text(session_id: str, sentence_id: str, new_text: str, method: str,
                       suggestion_id: Optional[int] = None, *, to_original: bool = False,
                       expect_revision: Optional[int] = None, extra: Optional[Dict] = None) -> Optional[Dict]:
@@ -133,11 +140,20 @@ def set_sentence_text(session_id: str, sentence_id: str, new_text: str, method: 
         if sentence is None:
             raise LookupError("未找到句子")
         before = sentence.get("current_text", sentence["original_text"])
+        sentence.pop("fragment_edits", None)
         if not to_original:
+            mark_manual_target(session, sentence)
             sentence["current_text"] = new_text
             sentence["is_applied"] = True
             sentence["selected_suggestion_id"] = suggestion_id
         else:
+            if sentence.pop("manual_target", False):
+                sentence["needs_mod"] = False
+                sentence["suggestions"] = []
+                sentence["reason"] = None
+                sentence.pop("regenerate", None)
+                count = "skipped_count" if sentence.pop("manual_skipped", False) else "need_mod_count"
+                session[count] = max(0, session.get(count, 0) - 1)
             sentence["current_text"] = sentence["original_text"]
             sentence["is_applied"] = False
             sentence["selected_suggestion_id"] = None

@@ -294,6 +294,10 @@ export const wordOptAPI = {
   getSession: (sessionId) => api.get(`/word-opt/session/${sessionId}`),
   retrySession: (sessionId) => api.post(`/word-opt/session/${sessionId}/retry`),
   getSessionProgress: (sessionId, since) => api.get(`/word-opt/session/${sessionId}/progress`, { params: { since } }),
+  fragmentSuggestions: (sessionId, payload, signal) =>
+    api.post(`/word-opt/session/${sessionId}/fragment/suggestions`, payload, { timeout: 60000, signal }),
+  applyFragment: (sessionId, payload) =>
+    api.post(`/word-opt/session/${sessionId}/fragment/apply`, payload),
   generateSuggestion: (sessionId, sentenceId, force = false) =>
     api.post(`/word-opt/session/${sessionId}/generate-suggestion`, { sentence_id: sentenceId, force }, { timeout: 60000 }),
   // expectRevision：页面最后读到的修订号；版本已被其他操作更新时后端返回 409，避免覆盖

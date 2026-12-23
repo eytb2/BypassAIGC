@@ -302,3 +302,18 @@ code {
   outline-offset: 1px;
   background-color: #ede9fe !important;
 }
+
+.docx-aigc-mark.docx-aigc-manual,
+.docx-viewer-host .word-fragment-selected {
+  color: #c2410c !important;
+  background-color: #ffedd5 !important;
+  border-bottom: 2px dashed #fb923c !important;
+}
+.docx-viewer-host .word-fragment-selected {
+  background-color: #fed7aa !important;
+}
+.docx-viewer-host .word-fragment-preview {
+  color: #1d4ed8 !important;
+  background-color: #dbeafe !important;
+  border-bottom: 2px dashed #60a5fa !important;
+}

@@ -10,6 +10,8 @@ import {
 import * as docx from 'docx-preview';
 import { wordOptAPI, wordDocsAPI } from '../api';
 import SentenceHistoryPanel from '../components/word/SentenceHistoryPanel';
+import FragmentPanel, { SelectionMenu } from '../components/word/FragmentPanel';
+import { alignWordWhitespace, bodyParagraphs, readSelection } from '../components/word/wordSelection';
 import VersionToolbar from '../components/word/VersionToolbar';
 
 const MODE_NAMES = {
@@ -145,6 +147,7 @@ function wrapRangeInElement(parentEl, searchText, sentence, onSelect, isSweep = 
       mark.title = title;
       mark.onclick = (e) => {
         e.stopPropagation();
+        if (!window.getSelection()?.isCollapsed) return;
         onSelect(sentence.id, e);
       };
 
@@ -231,6 +234,20 @@ const WordSessionDetailPageContent = () => {
   const [showShortcutsModal, setShowShortcutsModal] = useState(false); // 快捷键说明弹窗
   const [showBatchConfirmModal, setShowBatchConfirmModal] = useState(false); // 一键采纳确认弹窗
   const [mobileTab, setMobileTab] = useState('doc'); // 移动端双视图：'doc' (文档视图) | 'drawer' (AI建议视图)
+
+  const [selection, setSelection] = useState(null);
+  const [fragment, setFragment] = useState(null);
+  const selectionSequence = useRef(0);
+  const [fragmentPreview, setFragmentPreview] = useState(null);
+  const activePart = fragment?.parts[fragment.index];
+  const pendingIds = useMemo(() => new Set((session?.review_marks || [])
+    .filter(mark => mark.state === 'pending').map(mark => mark.sentence_id)), [session?.review_marks]);
+  const closeMenu = useCallback(() => setSelection(null), []);
+  const closeFragment = useCallback(() => {
+    selectionSequence.current++;
+    setFragment(null);
+    setFragmentPreview(null);
+  }, []);
 
   // 动画与微动效引用
   const justAppliedIdRef = useRef(null);
@@ -475,18 +492,80 @@ const WordSessionDetailPageContent = () => {
     sessionRef.current = session;
   }, [session]);
 
+  // 普通划选只显示菜单。选段复制和临时预览期间不把显示中的临时文本当作原文。
+  const captureSelection = () => {
+    if (selecting || isApplying || isRenderingRef.current) return;
+    try {
+      const picked = readSelection(docxContainerRef.current, session);
+      if (picked && (previewText || fragmentPreview)) {
+        toast('请先退出预览，再划选正文');
+        return;
+      }
+      setSelection(picked);
+    } catch (error) {
+      setSelection(null);
+      toast.error(error.message);
+    }
+  };
+
+  const startFragment = async mode => {
+    const { parts, revision } = selection;
+    closeMenu();
+    window.getSelection()?.removeAllRanges();
+    if ((session.revision || 0) !== revision) {
+      toast.error('文档已更新，请重新划选');
+      return;
+    }
+    setChoice(null);
+    setIsCustomMode(false);
+    closeFragment();
+    if (mode === 'review') {
+      const marks = new Map((session.review_marks || []).map(mark => [mark.sentence_id, mark]));
+      for (const { sentence_id } of parts) marks.set(sentence_id, { sentence_id, state: 'pending' });
+      if (marks.size > 500) return toast.error('复查标记最多 500 条，请先清理已完成的标记');
+      try {
+        const { data } = await wordDocsAPI.updateMeta(sessionId, { review_marks: [...marks.values()] }, revision);
+        setSession(previous => (previous.revision || 0) > data.revision ? previous : data);
+        toast.success(`已将 ${parts.length} 句标记为待复查`);
+      } catch (err) {
+        toast.error(err.response?.data?.detail || '复查标记未保存');
+      }
+      return;
+    }
+    setFragment({ parts, index: 0, mode, revision, sequence: ++selectionSequence.current });
+    setMobileTab('drawer');
+  };
+
+  const advanceFragment = (updated = null) => {
+    if (updated) setSession(previous => (previous.revision || 0) > updated.revision ? previous : updated);
+    // 保存期间若已切换选区，只同步已落盘的正文，不把用户带回旧面板。
+    if (fragment.sequence !== selectionSequence.current) return;
+    setFragmentPreview(null);
+    if (fragment.index + 1 < fragment.parts.length) {
+      setFragment({ ...fragment, index: fragment.index + 1, revision: updated?.revision ?? fragment.revision });
+    } else {
+      closeFragment();
+      if (updated) setSelectedSentenceId(activePart.sentence_id);
+    }
+  };
+
+  useEffect(() => {
+    if (selecting || (fragment && fragment.revision !== (session?.revision || 0))) closeFragment();
+  }, [selecting, session?.revision, fragment, closeFragment]);
+
   // 5. 在标准 Word DOM 上高效标注红句与绿句（O(N) 优化，按段落索引精准对位）
   const highlightSentencesInDocxDOM = useCallback((targetSession = null) => {
     const currentSession = targetSession || sessionRef.current || session;
     const container = docxContainerRef.current;
     if (!container || !currentSession || !Array.isArray(currentSession.paragraphs)) return;
 
-    const pElements = Array.from(container.querySelectorAll('p, .docx-standard-doc p'));
+    const pElements = bodyParagraphs(container);
     if (pElements.length === 0) return;
 
     const rendered = new Map(Array.from(container.querySelectorAll('mark[data-sentence-id]'),
       (node) => [node.dataset.sentenceId, node.closest('p')]));
     const select = (sid, event) => {
+      closeFragment();
       if (event?.shiftKey || selectingRef.current) {
         setSelectedIds((ids) => ids.includes(sid) ? ids.filter((id) => id !== sid) : [...ids, sid]);
       } else {
@@ -507,8 +586,24 @@ const WordSessionDetailPageContent = () => {
         const key = text.trim();
         // 采用旧句后原 DOM 中仍是上一步的文字，必须先按标记更新，不能按新文字查找。
         const el = rendered.get(sentence.id) || target;
-        if (el && sentence.needs_mod && key) {
-          wrapRangeInElement(el, key, sentence, select, justAppliedIdRef.current === sentence.id, offset);
+        const manual = sentence.manual_target || pendingIds.has(sentence.id) || activePart?.sentence_id === sentence.id;
+        if (el && (sentence.needs_mod || manual) && key) {
+          const searchText = el.textContent.startsWith(text, offset) ? text : key;
+          wrapRangeInElement(el, searchText, sentence, select, justAppliedIdRef.current === sentence.id, offset);
+          if (manual && !sentence.is_applied) {
+            const mark = el.querySelector(`[data-sentence-id="${sentence.id}"]`);
+            if (mark) {
+              mark.classList.replace('docx-aigc-need-mod', 'docx-aigc-manual');
+              mark.title = pendingIds.has(sentence.id) ? '待复查' : '手动指定';
+            }
+          }
+        } else if (rendered.has(sentence.id)) {
+          // 临时标记不改变原始检测结果。退出时保留 Word 内部的格式节点。
+          const mark = el.querySelector(`[data-sentence-id="${sentence.id}"]`);
+          if (mark) {
+            if (mark.textContent !== text) mark.textContent = text;
+            mark.replaceWith(...mark.childNodes);
+          }
         }
         offset += text.length;
       }
@@ -520,13 +615,14 @@ const WordSessionDetailPageContent = () => {
     justAppliedIdRef.current = null;
 
     // 恢复当前句的定位边框
-    if (selectedSentenceIdRef.current) {
-      const activeEl = container.querySelector(`[data-sentence-id="${selectedSentenceIdRef.current}"]`);
+    const activeId = activePart?.sentence_id || selectedSentenceIdRef.current;
+    if (activeId) {
+      const activeEl = container.querySelector(`[data-sentence-id="${activeId}"]`);
       if (activeEl) {
         activeEl.classList.add('docx-aigc-active');
       }
     }
-  }, [session]);
+  }, [session, activePart, pendingIds, closeFragment]);
 
   // 同步当前活动句的视觉锚点样式（高亮+光圈+平滑滚动）
   const updateActiveVisualAnchor = useCallback((activeId) => {
@@ -575,7 +671,8 @@ const WordSessionDetailPageContent = () => {
       });
 
       const cur = sessionRef.current;
-      if (cur) {
+      if (cur && docxContainerRef.current) {
+        alignWordWhitespace(docxContainerRef.current, cur.paragraphs);
         highlightSentencesInDocxDOM(cur);
       }
     } catch (err) {
@@ -595,10 +692,28 @@ const WordSessionDetailPageContent = () => {
   }, [loading, session, renderDocxDocument]);
 
   useLayoutEffect(() => {
-    if (docxRenderedRef.current && session) {
+    if (docxRenderedRef.current && !isRenderingRef.current && session) {
       highlightSentencesInDocxDOM(session);
     }
   }, [session, highlightSentencesInDocxDOM]);
+
+  useLayoutEffect(() => {
+    if (!activePart || isDocxRendering) return;
+    const mark = docxContainerRef.current?.querySelector(`mark[data-sentence-id="${activePart.sentence_id}"]`);
+    if (!mark) return;
+    const { prefix, text, suffix } = activePart;
+    const nodes = Array.from(mark.childNodes);
+    const span = document.createElement('span');
+    span.className = fragmentPreview ? 'word-fragment-preview' : 'word-fragment-selected';
+    span.textContent = fragmentPreview || text;
+    mark.replaceChildren(prefix, span, suffix);
+    return () => mark.replaceChildren(...nodes);
+  }, [activePart, fragmentPreview, isDocxRendering, session, highlightSentencesInDocxDOM]);
+
+  useEffect(() => {
+    if (!activePart) return;
+    docxContainerRef.current?.querySelector('.word-fragment-selected')?.scrollIntoView({ block: 'nearest' });
+  }, [activePart]);
 
   // 只临时替换 Word 标记内的节点。切换方案、翻句或刷新会话时先还原原有排版，
   // 再由上面的标注逻辑写入最新已保存的正文，预览不进入会话和导出数据。
@@ -684,6 +799,9 @@ const WordSessionDetailPageContent = () => {
       const res = await wordOptAPI.restoreSentence(sessionId, sentence.id, session.revision);
       setChoice(null);
       setSession(res.data);
+      if (sentence.manual_target && !pendingIds.has(sentence.id)) {
+        setSelectedSentenceId(id => id === sentence.id ? null : id);
+      }
       toast.success('已还原为采纳前原文');
     } catch (err) {
       console.error('还原失败:', err);
@@ -691,7 +809,7 @@ const WordSessionDetailPageContent = () => {
     } finally {
       setIsApplying(false);
     }
-  }, [sentence, session, sessionId, isApplying]);
+  }, [sentence, session, sessionId, isApplying, pendingIds]);
 
   // 10. 一键采纳全部首选方案（精准反馈采纳数与跳过数）
   const handleBatchApplyAll = async () => {
@@ -727,6 +845,14 @@ const WordSessionDetailPageContent = () => {
         return;
       }
 
+      if (selection) {
+        if (e.key === 'Escape') {
+          closeMenu();
+          window.getSelection()?.removeAllRanges();
+        }
+        return;
+      }
+      if (fragment) return;
       const tag = e.target.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || e.target.isContentEditable) {
         return;
@@ -768,6 +894,9 @@ const WordSessionDetailPageContent = () => {
   }, [
     showShortcutsModal,
     showBatchConfirmModal,
+    selection,
+    fragment,
+    closeMenu,
     handleNext,
     handlePrev,
     handleApply,
@@ -1029,7 +1158,7 @@ const WordSessionDetailPageContent = () => {
       {/* 版本工具条：查重率 / 备注、定稿锁定、复制为新草稿、复查标记 */}
       <VersionToolbar
         session={session}
-        activeSentenceId={selectedSentenceId}
+        activeSentenceId={activePart?.sentence_id || selectedSentenceId}
         selecting={selecting}
         selectedIds={selectedIds}
         onToggleSentence={(id) => setSelectedIds((ids) => (ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id]))}
@@ -1037,9 +1166,16 @@ const WordSessionDetailPageContent = () => {
           const enable = typeof next === 'boolean' ? next : !selecting;
           setSelecting(enable);
           if (!enable) setSelectedIds([]);
-          if (focusId) setSelectedSentenceId(focusId);
+          if (focusId) { closeFragment(); setSelectedSentenceId(focusId); }
         }}
-        onChanged={(updated) => setSession((prev) => ({ ...prev, ...updated }))}
+        onChanged={(updated) => {
+          // 仅本页成功提交的元数据更新可沿用原选区。外部修订冲突仍须重新定位。
+          if (updated.session_id !== sessionId) return;
+          setSession(prev => ({ ...prev, ...updated }));
+          if (!updated.locked && fragment && updated.revision === fragment.revision + 1) {
+            setFragment(prev => prev === fragment ? { ...prev, revision: updated.revision } : prev);
+          }
+        }}
         onRevisionConflict={() => loadSession(false)}
         onForked={(draft) => {
           // 复制出的是一个新的版本：直接打开新草稿（页面按 sessionId 重新挂载），而不是刷新当前版本。
@@ -1060,6 +1196,9 @@ const WordSessionDetailPageContent = () => {
         </div>
       )}
 
+      {selection && <SelectionMenu selection={selection} locked={isLocked}
+        onAction={startFragment} onClose={closeMenu} />}
+
       {/* 主工作区：左侧文档视图 + 迷你热力导航轴 + 右侧建议抽屉 */}
       <div className="flex-1 min-h-0 flex overflow-hidden relative">
         {/* 左侧文档工作区 */}
@@ -1067,6 +1206,7 @@ const WordSessionDetailPageContent = () => {
           {/* 标准 docx-preview 视图 */}
           <div
             ref={scrollContainerRef}
+            onScroll={closeMenu}
             className="flex-1 h-full overflow-y-auto p-2 sm:p-6 md:p-8 custom-scrollbar relative"
           >
             {isDocxRendering && (
@@ -1079,6 +1219,8 @@ const WordSessionDetailPageContent = () => {
             {/* 核心挂载点：docx-preview 官方渲染容器 */}
             <div
               ref={docxContainerRef}
+              onMouseUp={captureSelection}
+              onTouchEnd={captureSelection}
               className="docx-viewer-host max-w-4xl mx-auto shadow-xl rounded-lg bg-white"
             />
           </div>
@@ -1097,6 +1239,7 @@ const WordSessionDetailPageContent = () => {
                     <button
                       key={item.sentence.id}
                       onClick={() => {
+                        closeFragment();
                         setSelectedSentenceId(item.sentence.id);
                         setSelectedParagraphIndex(item.pIndex);
                         setMobileTab('drawer');
@@ -1109,7 +1252,8 @@ const WordSessionDetailPageContent = () => {
                       } ${
                         isApplied
                           ? 'bg-emerald-500 hover:bg-emerald-600'
-                          : 'bg-rose-400 hover:bg-rose-500'
+                          : item.sentence.manual_target || pendingIds.has(item.sentence.id)
+                          ? 'bg-orange-400 hover:bg-orange-500' : 'bg-rose-400 hover:bg-rose-500'
                       }`}
                     >
                       {isSelected && <div className="w-1 h-1 bg-white rounded-full" />}
@@ -1126,6 +1270,12 @@ const WordSessionDetailPageContent = () => {
 
         {/* 右侧抽屉面板 (三条建议修改方案与确认，支持手机端全屏查看) */}
         <div className={`w-full md:w-[450px] flex-shrink-0 h-full bg-white/95 backdrop-blur-md border-l border-gray-200/90 flex flex-col shadow-lg z-20 overflow-hidden ${mobileTab === 'drawer' ? 'flex' : 'hidden md:flex'}`}>
+          {fragment ? (
+            <FragmentPanel key={`${fragment.sequence}-${fragment.index}`} fragment={fragment} sessionId={sessionId}
+              shortcutsDisabled={Boolean(selection || showShortcutsModal || showBatchConfirmModal)}
+              onPreview={setFragmentPreview} onClose={closeFragment} onNext={() => advanceFragment()}
+              onSaved={advanceFragment} onShowDoc={() => setMobileTab('doc')} />
+          ) : <>
           {/* 面板头部 */}
           <div className="p-3 sm:p-4 border-b border-gray-100 flex-shrink-0 flex items-center justify-between bg-gray-50/80">
             <div className="flex items-center gap-2">
@@ -1173,6 +1323,9 @@ const WordSessionDetailPageContent = () => {
 
           {/* 面板主体内容 */}
           <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4 custom-scrollbar">
+            {!selecting && <p className="text-xs leading-relaxed text-gray-500">
+              未标红的文字也可以处理。划选正文可{isLocked ? '标记待复查' : '生成建议、标记待复查或手动修改'}。
+            </p>}
             {!selectedSentenceData ? (
               <div className="text-center py-16 px-4">
                 <div className="w-12 h-12 bg-red-50 text-red-500 rounded-2xl flex items-center justify-center mx-auto mb-3">
@@ -1478,6 +1631,7 @@ const WordSessionDetailPageContent = () => {
               )}
             </div>
           )}
+          </>}
         </div>
       </div>
 

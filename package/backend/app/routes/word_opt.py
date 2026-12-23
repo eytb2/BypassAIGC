@@ -6,14 +6,14 @@ from typing import Optional, List, Dict, Any
 from urllib.parse import quote
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Query, Depends, BackgroundTasks, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models.models import User
 from app.config import settings
 from app.services.ai_service import AIService
-from app.services import word_opt_service
+from app.services import word_opt_service, word_fragment_service
 from app.services.word_identity import owner_key_of, verify_session_owner
 from fastapi.concurrency import run_in_threadpool
 from app.services.word_opt_service import (
@@ -291,6 +291,46 @@ async def generate_suggestion_for_sentence(
         "reason": target_sentence.get("reason"),
         "suggestions": target_sentence["suggestions"]
     }
+
+
+class FragmentRequest(BaseModel):
+    sentence_id: str
+    start: int = Field(ge=0)
+    text: str = Field(min_length=1)
+    expect_revision: int = Field(ge=0)
+
+
+class FragmentApplyRequest(FragmentRequest):
+    replacement: str
+    suggestion_id: Optional[int] = Field(default=None, ge=1, le=3)
+
+
+@router.post("/session/{session_id}/fragment/suggestions")
+async def fragment_suggestions(req: FragmentRequest, session_and_user: tuple = Depends(get_user_word_session)):
+    session, _ = session_and_user
+    try:
+        return await word_fragment_service.suggest(
+            session, req.sentence_id, req.start, req.text, req.expect_revision)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise rethrow_edit_error(exc, "生成片段建议失败") from exc
+
+
+@router.post("/session/{session_id}/fragment/apply")
+def apply_fragment(req: FragmentApplyRequest, session_and_user: tuple = Depends(get_user_word_session)):
+    session, _ = session_and_user
+    try:
+        updated = word_fragment_service.apply_fragment(
+            session["session_id"], req.sentence_id, req.start, req.text, req.expect_revision,
+            req.replacement, req.suggestion_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise rethrow_edit_error(exc, "应用片段修改失败") from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="会话已删除")
+    return json_response(updated)
 
 
 @router.post("/session/{session_id}/apply")

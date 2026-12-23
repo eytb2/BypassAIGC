@@ -161,6 +161,9 @@ def fork_session(session_id: str, user_id: int, *, scope: str = "full",
                     target = sentence["id"] in marked
                 else:
                     target = sentence["id"] in chosen
+                if sentence.get("manual_target"):
+                    # 选段复制时，未选中的手动句只计入 skipped_count。
+                    sentence["manual_skipped"] = not target
                 if target:
                     sentence["selected_suggestion_id"] = None
                     sentence["regenerate"] = True
