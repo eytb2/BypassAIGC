@@ -17,6 +17,7 @@ from typing import Dict, List, Optional
 
 from app.services import word_compare_service as compare
 from app.services.word_locks import document_lock, session_lock
+from app.services.word_docs_service import _owner_id
 
 IMPORTS_FILE = "imports.json"
 IMPORTS_LIMIT = 50
@@ -71,14 +72,27 @@ def import_document(base_session_id: str, user_id: int, upload_session_id: str, 
         raise ValueError("外部文档必须是尚未关联的临时上传")
     if not filename.lower().endswith(".docx"):
         raise ValueError("仅支持导入 .docx 格式的 Word 文档")
-    file_path = os.path.join(word.session_path(upload_session_id), "original.docx")
+
+    def same_owner(base_session: Dict, upload: Dict) -> bool:
+        """对齐基准与外部文档必须属于同一位所有者（管理员代为操作时也一样）。"""
+        return _owner_id(base_session) == _owner_id(upload)
 
     document_id = base.get("document_id")
+    upload_owner_key = uploaded.get("owner_key")
     with registry_guard(user_id, document_id):
         with session_lock(base_session_id):
             base = word.get_session(base_session_id)
             if base is None:
                 raise LookupError("版本不存在")
+            # 临时上传在进入锁之前可能已经被确认关联或删除：在锁内重新读取并校验状态。
+            uploaded = word.get_session(upload_session_id)
+            if uploaded is None:
+                raise LookupError("外部文档不存在")
+            if not uploaded.get("pending_link"):
+                raise ValueError("外部文档必须是尚未关联的临时上传")
+            if not same_owner(base, uploaded):
+                raise ValueError("外部文档与对齐基准必须属于同一位所有者")
+            file_path = os.path.join(word.session_path(upload_session_id), "original.docx")
             new_session = word.parse_docx_to_session(
                 file_path, filename, processing_mode=base.get("processing_mode", "paper_polish_enhance"),
                 user_id=user_id, user_email=base.get("user_email"))
@@ -113,6 +127,8 @@ def import_document(base_session_id: str, user_id: int, upload_session_id: str, 
                     "filename": filename,
                     "base_session_id": base_session_id,
                     "counts": alignment["counts"],
+                    # 超出逐句配对计算上限的替换块数量：这些块没有逐句对应关系，界面需要明确提示。
+                    "limited_blocks": alignment.get("limited_blocks", 0),
                     "note": note or "",
                 }])
                 _write_links(new_id, alignment)
@@ -121,37 +137,55 @@ def import_document(base_session_id: str, user_id: int, upload_session_id: str, 
                 word.delete_session(new_id, user_id=user_id)
                 raise
     # 导入完成后，临时上传不再需要：它已经作为新版本的原件保存。
-    word.delete_session(upload_session_id, user_id=user_id)
+    # 临时上传由当前调用账号创建：删除时带上它的账号身份指纹，与上传时的校验一致。
+    from app.services.word_identity import session_owned_by_identity
+    if uploaded is not None and session_owned_by_identity(uploaded, user_id, upload_owner_key):
+        word.delete_session(upload_session_id, user_id=user_id, owner_key=upload_owner_key)
     return word.get_session(new_id)
 
 
 def _carry_over_changes(base: Dict, new_session: Dict, alignment: Dict) -> None:
-    """把最近版本里已做的修改，沿对齐关系带到新版本中对应的句子上。
+    """沿对齐关系处理最近版本里已做的修改，并把外部文档带来的改动记入句子历史。
 
-    外部文档里的同一句话有三种情况，需要比较三方文字来区分：
-    - 与最近版本的当前文字相同：外部文档已包含这次修改，无需处理。
-    - 与最初的原文相同：外部文档没有改动这句，系统里已确认的修改应当保留。
-    - 与两者都不同：用户在外部又改了这句，以外部的新文字为准，这次修改会记入新版本的历史。
+    外部文档里的同一句话与最近版本（base）这一句相比有三种情况，需要比较三方文字来区分：
+    - 与最近版本的当前文字相同：外部文档已包含这次修改，新版本沿用为「已采纳」。
+    - 与最初的原文相同：外部文档保留的是原来的写法，系统里的修改不带到新版本
+      （以外部文档为准；之前的修改仍可在跨版本历史中查看）。
+    - 与两者都不同：用户在外部又改了这句，以外部的新文字为准，并记入新版本的历史。
+    没有对应旧句的新增句子如果与原文不同，同样记为外部修改。
     """
+    from app.services.word_edit_service import record_history
     base_sentences = {s["id"]: s for p in base["paragraphs"] for s in p["sentences"]}
     new_sentences = {s["id"]: s for p in new_session["paragraphs"] for s in p["sentences"]}
+    session_id = new_session["session_id"]
     for row in alignment["rows"]:
         old, new = row.get("old"), row.get("new")
-        if not old or not new or row["type"] not in ("same", "modified"):
+        if not new:
             continue
-        source, target = base_sentences.get(old["sentence_id"]), new_sentences.get(new["sentence_id"])
-        if not source or not target:
+        source = base_sentences.get(old["sentence_id"]) if old else None
+        target = new_sentences.get(new["sentence_id"])
+        if not target:
             continue
-        if source.get("needs_mod"):
+        if source and source.get("needs_mod"):
             # 最近版本里这一句需要优化：外部文档中对应的句子同样标记为待优化。
             target["needs_mod"] = True
-        if not source.get("is_applied"):
+        external_text = target["original_text"]
+        if source is None:
+            # 外部新增的句子：外部文档就是它的原件，没有「之前的写法」。
             continue
-        if target["original_text"] == source["original_text"]:
-            # 外部文档没有改动这句：沿用最近版本中已经确认的修改。
-            target["current_text"] = source["current_text"]
+        if external_text == source["original_text"]:
+            # 外部文档保留最初的写法：不沿用系统里的修改，也不记历史（文字没有变化）。
+            continue
+        if external_text == source.get("current_text", source["original_text"]):
+            # 外部文档已经包含这次修改：沿用为已采纳，并带上它采用的方案编号。
+            target["current_text"] = external_text
             target["is_applied"] = True
             target["selected_suggestion_id"] = source.get("selected_suggestion_id")
+            continue
+        # 外部文档里这一句与最近版本和最初原文都不同：记为一次外部修改。
+        if external_text != source["original_text"]:
+            record_history(session_id, target["id"], source["original_text"], external_text, "import",
+                           {"source_session_id": base["session_id"], "source_sentence_id": source["id"]})
     new_session["need_mod_count"] = sum(
         1 for p in new_session["paragraphs"] for s in p["sentences"] if s.get("needs_mod"))
     new_session["total_to_process"] = new_session["need_mod_count"]

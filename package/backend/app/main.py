@@ -2,6 +2,7 @@ from fastapi import FastAPI, Request, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
+import logging
 import os
 import sys
 from datetime import datetime, timedelta
@@ -117,6 +118,13 @@ async def startup_event():
     init_db()
     from app.services.word_opt_service import recover_interrupted_sessions
     recover_interrupted_sessions()
+    # 核对文档登记与实际存在的会话，修复指向已删除会话、重复或不一致的登记条目。
+    from app.services.word_docs_service import repair_registry
+    try:
+        repair_registry()
+    except Exception as exc:
+        # 登记修复失败不阻止服务启动：接口按会话逐个校验，坏条目只影响它自己。
+        logging.getLogger(__name__).warning("Word 文档登记核对未完成: %s", exc)
 
     db = SessionLocal()
     try:

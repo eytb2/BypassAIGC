@@ -135,6 +135,14 @@ export default function ImportDocumentDialog({ session, onClose, onImported }) {
                 <span className="text-gray-500">相同 {counts.same}</span>
               </div>
 
+              {preview.limited_blocks > 0 && (
+                <p className="flex items-start gap-1.5 rounded-lg bg-amber-50 px-3 py-2 text-[12px] leading-relaxed text-amber-800">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 flex-none" />
+                  外部文档里有一处大范围改写，无法逐句对应，这一部分按「整段删除 + 整段新增」显示。
+                  {counts.modified === 0 ? '其余内容没有逐句的修改。' : '其余修改已逐句对应。'}
+                </p>
+              )}
+
               {changes.length === 0 ? (
                 <p className="rounded-xl bg-gray-50 px-4 py-8 text-center text-[13px] text-gray-500">
                   外部文档与当前版本内容一致，没有差异。
@@ -170,8 +178,9 @@ export default function ImportDocumentDialog({ session, onClose, onImported }) {
                 <p className="font-semibold">导入后会发生什么</p>
                 <ul className="mt-1 list-disc space-y-0.5 pl-4">
                   <li>外部文档会成为这份文档的一个新版本，它本身被原样保存，导出时以它为原件。</li>
-                  <li>当前版本里已经确认、而外部文档没有改动的句子，会保留已确认的修改。</li>
-                  <li>外部文档改过的句子以外部内容为准；之前对这些句子的修改记录仍然可以在历史中查看。</li>
+                  <li>外部文档已经包含当前版本里已确认修改的句子，会标为已采纳。</li>
+                  <li>外部文档仍是原来写法的句子，以外部文档为准：系统里对这句话的修改不会覆盖它。</li>
+                  <li>外部文档改成了另一种写法的句子，以外部内容为准，并记入这句话的修改历史；之前对这些句子的修改记录仍然可以在历史中查看。</li>
                   <li>当前版本不会被改动，可以随时切回。</li>
                 </ul>
               </div>

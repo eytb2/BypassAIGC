@@ -87,19 +87,36 @@ def fork_session(session_id: str, user_id: int, *, scope: str = "full",
         raise ValueError("不支持的复制范围")
     if scope == "selection" and not sentence_ids:
         raise ValueError("选段复制需要至少选择一个句子")
+    if sentence_ids and scope != "selection":
+        raise ValueError("只有选段复制可以指定句子")
     # 固定加锁顺序：先文档锁（按 id 排序）再会话锁，与其他「文档+会话」操作保持一致，避免死锁。
     from contextlib import ExitStack
-    from app.services.word_locks import document_lock
+    from app.services.word_locks import document_lock, lock_for
+    from app.services.word_docs_service import _owner_id
     preview = get_session(session_id)
     if preview is None:
         raise LookupError("版本不存在")
     with ExitStack() as stack:
         if preview.get("document_id"):
             stack.enter_context(document_lock(preview["document_id"]))
+        else:
+            # 尚未登记的旧版会话：新建文档与查重需要整体原子化，因此取用户登记锁。
+            stack.enter_context(lock_for("user:" + str(int(user_id))))
         stack.enter_context(session_lock(session_id))
         source = get_session(session_id)
         if source is None:
             raise LookupError("版本不存在")
+        if source.get("pending_link"):
+            # 还在等待用户确认关联的上传不能作为复制来源。
+            raise ValueError("该上传尚未确认关联，请先确认上传")
+        if _owner_id(source) != int(user_id):
+            # 复制出的草稿只能登记在会话所有者名下。
+            raise LookupError("版本不存在")
+        if not source.get("document_id"):
+            # 旧版会话尚未登记到任何文档：先把它登记为独立文档，草稿才能归入同一份文档。
+            _register(source, user_id, kind="upload")
+            save_session(source)
+            stack.enter_context(document_lock(source["document_id"]))
         new_id = str(uuid.uuid4())
         source_dir = os.path.join(DATA_DIR, session_id)
         new_dir = os.path.join(DATA_DIR, new_id)
@@ -120,12 +137,21 @@ def fork_session(session_id: str, user_id: int, *, scope: str = "full",
         draft["revision"] = 0
         draft["forked_from"] = session_id
         draft["fork_scope"] = scope
+        # 复制出的草稿带有明确的复制目标：后台处理、重试与「待处理」统计都只认这些目标，
+        # 不会把没有选中的句子也拿去调用模型。
+        draft["regenerate_mode"] = "explicit"
+        known_ids = {s["id"] for p in draft["paragraphs"] for s in p["sentences"]}
+        chosen = set(sentence_ids or [])
+        if chosen - known_ids:
+            # 句子编号不存在（例如页面切换了版本后仍提交旧编号）：整次复制拒绝，不猜测对应关系。
+            raise ValueError("所选句子不在当前版本中，请刷新后重试")
         draft["label"] = label or {"full": "完整副本", "review": "复查草稿", "selection": "选段草稿"}[scope]
         if scope != "review":
             draft["review_marks"] = []
         # 父版本当前的全文原样保留；只决定哪些句子需要基于最新文字重新生成建议。
-        marked = {mark.get("sentence_id") for mark in draft.get("review_marks") or []}
-        chosen = set(sentence_ids or [])
+        # 只有「待复查」的句子才是复查目标；已复查与跳过的标记只是记录，不触发重新生成。
+        marked = {mark.get("sentence_id") for mark in draft.get("review_marks") or []
+                  if mark.get("state", "pending") == "pending"}
         for paragraph in draft["paragraphs"]:
             for sentence in paragraph["sentences"]:
                 sentence.pop("regenerate", None)
@@ -146,9 +172,14 @@ def fork_session(session_id: str, user_id: int, *, scope: str = "full",
         draft["need_mod_count"] = regenerate_count
         draft["total_to_process"] = regenerate_count
         draft["current_position"] = 0
+        # 没有任何需要重新生成的句子时，草稿直接完成，不会停留在「处理中」。
         draft["current_stage"] = "generating" if regenerate_count else "completed"
+        draft["status"] = "processing" if regenerate_count else "completed"
         draft["progress"] = 10.0 if regenerate_count else 100.0
         draft["completed_at"] = None if regenerate_count else draft["created_at"]
+        draft["generation_started"] = bool(regenerate_count)
+        draft["skipped_count"] = sum(1 for p in draft["paragraphs"] for s in p["sentences"]
+                                    if s.get("needs_mod") and not s.get("regenerate"))
         draft["modified_count"] = sum(1 for p in draft["paragraphs"] for s in p["sentences"] if s.get("is_applied"))
         draft.pop("check_rate", None)
         draft.pop("aigc_rate", None)

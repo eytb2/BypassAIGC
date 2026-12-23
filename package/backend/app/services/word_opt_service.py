@@ -14,6 +14,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from app.config import settings
 from app.services.ai_service import AIService, remove_thinking_tags
 from app.services.word_locks import InvalidIdentifier, valid_session_id
+from app.services.word_identity import session_owned_by_identity, stamp_session
 
 
 DATA_DIR = os.path.join(
@@ -303,7 +304,8 @@ def parse_docx_to_session(
     filename: str,
     processing_mode: str = "paper_polish_enhance",
     user_id: Optional[int] = None,
-    user_email: Optional[str] = None
+    user_email: Optional[str] = None,
+    owner_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """读取 docx 并构建文档的结构化 AST / Session 数据"""
     session_id = str(uuid.uuid4())
@@ -373,6 +375,8 @@ def parse_docx_to_session(
         "modified_count": 0,
         "user_id": user_id,
         "user_email": user_email,
+        # 账号身份指纹：user_id 在账号删除后可能被新账号复用，仅凭 id 无法区分。
+        **({"owner_key": owner_key} if owner_key else {}),
         # 版本管理新增字段（均可选，旧会话读取时按默认值处理）
         "document_id": None,
         "original_filename": filename,
@@ -474,9 +478,14 @@ def list_sessions(
     user_id: Optional[int] = None,
     is_admin: bool = False,
     user_dict: Optional[Dict[int, Dict[str, Any]]] = None,
-    email_filter: Optional[str] = None
+    email_filter: Optional[str] = None,
+    owner_key: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """列出 Word 降重会话（普通用户仅看本人，管理员看全量且按邮箱展示）"""
+    """列出 Word 降重会话（普通用户仅看本人，管理员看全量且按邮箱展示）。
+
+    owner_key 是调用账号的身份指纹：带有指纹的会话必须与它一致才算本人数据，
+    这样被删除账号留下的数据不会因为 id 复用而出现在新账号的列表里。
+    """
     sessions = []
     if not os.path.exists(DATA_DIR):
         return sessions
@@ -490,7 +499,7 @@ def list_sessions(
             # 权限过滤：非管理员只能查看属于自己的会话
             if not is_admin:
                 # 历史未标记数据默认归管理员，普通用户不可见
-                if s_user_id is None or s_user_id != user_id:
+                if s_user_id is None or not session_owned_by_identity(data, user_id, owner_key):
                     continue
             # 计算展示用邮箱（管理员视角下展示邮箱而非卡密）
             email = data.get("user_email")
@@ -534,13 +543,17 @@ def list_sessions(
     return sessions
 
 
-def delete_session(session_id: str, user_id: Optional[int] = None, is_admin: bool = False) -> bool:
-    """删除会话目录及文件（带权限校验）"""
+def delete_session(session_id: str, user_id: Optional[int] = None, is_admin: bool = False,
+                   owner_key: Optional[str] = None) -> bool:
+    """删除会话目录及文件（带权限校验）。
+
+    owner_key 是调用账号的身份指纹；带有指纹的会话必须与它一致才能删除。
+    """
     session = get_session(session_id)
     if not session:
         return False
     if not is_admin and user_id is not None:
-        if session.get("user_id") != user_id:
+        if not session_owned_by_identity(session, user_id, owner_key):
             return False
 
     # 先校验会话 id，再读取内容与权限，最后才删除目录。
@@ -549,7 +562,7 @@ def delete_session(session_id: str, user_id: Optional[int] = None, is_admin: boo
         import shutil
         from app.services.word_docs_service import remove_registration
         # 先移出文档登记再删除目录，避免登记里留下指向已删除会话的版本。
-        remove_registration(session, user_id, is_admin)
+        remove_registration(session, user_id, is_admin, owner_key=owner_key)
         shutil.rmtree(session_dir, ignore_errors=True)
         return True
     return False
@@ -610,6 +623,62 @@ def _history_for(session_id: str, sentence_id: str, session=None):
         return []
 
 
+async def regenerate_sentence(session_id: str, sentence_id: str, *, force: bool = False,
+                              expect_revision: Optional[int] = None) -> Optional[Dict]:
+    """为用户指定的某一句话生成或重新生成建议（「换一批」、手动重新生成时调用）。
+
+    与后台重新生成使用同一套输入，保证单句重新生成与批量处理看到的内容一致：
+    以这句话当前使用的文字为对象，带上当前段落文字、有界的修改历史与用户备注。
+
+    模型调用不在会话锁内进行：先在锁内读取输入并校验状态，调用模型，再在锁内写回结果。
+    调用期间用户可以继续编辑其他句子；写回时只更新这一句的建议，不改动正文。
+    """
+    from app.services.word_edit_service import LockedDocumentError, StaleRevisionError, find_sentence
+    from app.services.word_locks import session_lock
+
+    with session_lock(session_id):
+        session = get_session(session_id)
+        if session is None:
+            return None
+        sentence = find_sentence(session, sentence_id)
+        if sentence is None:
+            raise LookupError("未找到句子")
+        if not force and len(sentence.get("suggestions") or []) >= 3:
+            # 已有完整建议且未要求换一批：直接返回，不调用模型。
+            return session
+        if session.get("locked"):
+            # 重新生成建议需要调用模型；已定稿的版本保持原样，请先解锁或复制为新草稿。
+            raise LockedDocumentError("该版本已定稿锁定，请换新草稿继续修改")
+        if expect_revision is not None and int(session.get("revision", 0)) != int(expect_revision):
+            raise StaleRevisionError("文档已被其他操作更新，请刷新后重试", session)
+        source_text = sentence.get("current_text", sentence["original_text"])
+        paragraph = next(p for p in session["paragraphs"] if sentence in p["sentences"])
+        context = "".join(
+            s.get("current_text", s.get("original_text", "")) for s in paragraph["sentences"]
+        ) or paragraph["original_text"]
+        edited_before = bool(sentence.get("is_applied"))
+        notes = bounded_sentence_context(
+            _history_for(session_id, sentence_id, session), session.get("note") or _parent_note(session))
+        mode = session.get("processing_mode", "paper_polish_enhance")
+
+    ai = AIService(model=settings.POLISH_MODEL, api_key=settings.POLISH_API_KEY,
+                   base_url=settings.POLISH_BASE_URL)
+    result = await generate_3_suggestions(source_text, context, ai, mode=mode,
+                                           edited_before=edited_before, revision_notes=notes)
+
+    with session_lock(session_id):
+        session = get_session(session_id)
+        if session is None:
+            return session
+        if session.get("locked"):
+            raise LockedDocumentError("该版本已定稿锁定，请换新草稿继续修改")
+        current = find_sentence(session, sentence_id)
+        if current is None or current.get("current_text", current["original_text"]) != source_text:
+            # 这句话在生成期间被改过了：旧结果不再适用，不覆盖新的内容。
+            return session
+        return merge_suggestions(session_id, {sentence_id: result}, overwrite=True)
+
+
 def _parent_note(session):
     """新草稿自身的备注为空时，参考父版本的备注（仅用于提示模型）。"""
     parent_id = (session or {}).get("forked_from")
@@ -628,21 +697,27 @@ def _sentence_targets(session):
     这样曾采纳过的句子不会被漏掉。
     """
     targets = []
+    # 从其他版本复制出的草稿带有明确目标（regenerate_mode=explicit）：只处理复制时选中的句子。
+    # 其余句子即使还需要优化、也还没有建议，也不会在后台、重试或进度统计中被自动送去生成。
+    explicit = session.get("regenerate_mode") == "explicit"
     for p in session["paragraphs"]:
         current_paragraph = "".join(
             s.get("current_text", s.get("original_text", "")) for s in p["sentences"]) or p["original_text"]
         for s in p["sentences"]:
             if s.get("regenerate"):
                 targets.append((p, s, s.get("current_text", s["original_text"]), current_paragraph, True))
+            elif explicit:
+                continue
             elif s.get("needs_mod") and not s.get("is_applied") and not s.get("suggestions"):
                 targets.append((p, s, s["original_text"], p["original_text"], False))
     return targets
 
 
 def _pending_count(session) -> int:
+    explicit = session.get("regenerate_mode") == "explicit"
     return sum(1 for p in session["paragraphs"] for s in p["sentences"]
                if s.get("regenerate") or
-               (s.get("needs_mod") and not s.get("is_applied") and not s.get("suggestions")))
+               (not explicit and s.get("needs_mod") and not s.get("is_applied") and not s.get("suggestions")))
 
 
 async def process_word_session_full(session_id: str):
@@ -678,17 +753,23 @@ async def process_word_session_full(session_id: str):
                     return
                 pending.clear()
                 last_save = time.monotonic()
-        session = merge_suggestions(session_id, pending, current_position=total) if pending else get_session(session_id)
-        if not session:
-            return
-        missing = _pending_count(session)
-        session.update(status="failed" if missing else "completed",
-                       error_message=f"{missing} 处未生成建议，已保留原文" if missing else None,
-                       current_stage="failed" if missing else "completed",
-                       current_position=total - missing,
-                       progress=round(100 * (total - missing) / total, 1) if total else 100,
-                       completed_at=datetime.utcnow().isoformat())
-        save_session(session)
+        from app.services.word_locks import session_lock
+        with session_lock(session_id):
+            if pending:
+                merge_suggestions(session_id, pending, current_position=total)
+            # 收尾时在会话锁内重新读取并写回：处理期间用户可能已经采纳、修改或删除了句子，
+            # 直接写回开始时读到的旧状态会覆盖这些修改。
+            session = get_session(session_id)
+            if not session:
+                return
+            missing = _pending_count(session)
+            session.update(status="failed" if missing else "completed",
+                           error_message=f"{missing} 处未生成建议，已保留原文" if missing else None,
+                           current_stage="failed" if missing else "completed",
+                           current_position=total - missing,
+                           progress=round(100 * (total - missing) / total, 1) if total else 100,
+                           completed_at=datetime.utcnow().isoformat())
+            save_session(session)
     except Exception:
         logging.exception("Word 后台处理失败")
         merge_suggestions(session_id, pending, status="failed", error_message="处理失败，可重试剩余句子")

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef, Component } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import {
   ArrowLeft, Download, CheckCircle, AlertCircle, FileText,
@@ -207,6 +207,7 @@ class ErrorBoundary extends Component {
 const WordSessionDetailPageContent = () => {
   const { sessionId } = useParams();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   // 基础状态
   const [session, setSession] = useState(null);
@@ -294,6 +295,17 @@ const WordSessionDetailPageContent = () => {
   useEffect(() => {
     loadSession(true);
   }, [loadSession]);
+
+  // 从工作台选择「选段复制」后带 ?select=fork 打开：进入选段模式，由用户在正文中勾选句子。
+  // 进入后从地址栏去掉这个参数，刷新页面时不会再次自动进入选段。
+  useEffect(() => {
+    if (searchParams.get('select') !== 'fork') return;
+    setSelecting(true);
+    setSelectedIds([]);
+    const next = new URLSearchParams(searchParams);
+    next.delete('select');
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
 
   // 处理中仅同步进度，完成或失败后再读取最新建议。
   useEffect(() => {
@@ -410,7 +422,6 @@ const WordSessionDetailPageContent = () => {
   useEffect(() => {
     if (!selectedSentenceData) return;
     const { sentence } = selectedSentenceData;
-
     // 默认高亮已采纳的那一条建议（如果有）
     if (sentence.is_applied && Array.isArray(sentence.suggestions)) {
       const appliedIdx = sentence.suggestions.findIndex(
@@ -428,7 +439,12 @@ const WordSessionDetailPageContent = () => {
     setIsCustomMode(false);
     setCustomText('');
 
-    if (session.status === 'completed' && sentence.needs_mod && (!sentence.suggestions || sentence.suggestions.length === 0)) {
+    // 按需为「还没有建议」的句子生成建议。
+    // 从其他版本复制出的草稿带有明确的生成范围（regenerate_mode === 'explicit'）：
+    // 只有复制时选中的句子才会生成，其余句子只是点击查看，不会因此调用模型。
+    // 需要时由用户点击「换一批」或「点击重新生成」。
+    const hasExplicitTargets = session.regenerate_mode === 'explicit';
+    if (!hasExplicitTargets && session.status === 'completed' && sentence.needs_mod && (!sentence.suggestions || sentence.suggestions.length === 0)) {
       handleGenerateSuggestions(sentence.id, false);
     }
   }, [selectedSentenceId, handleGenerateSuggestions]);
@@ -1032,6 +1048,7 @@ const WordSessionDetailPageContent = () => {
         activeSentenceId={selectedSentenceId}
         selecting={selecting}
         selectedIds={selectedIds}
+        onToggleSentence={(id) => setSelectedIds((ids) => (ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id]))}
         onToggleSelecting={(next, focusId) => {
           const enable = typeof next === 'boolean' ? next : !selecting;
           setSelecting(enable);
@@ -1040,7 +1057,14 @@ const WordSessionDetailPageContent = () => {
         }}
         onChanged={(updated) => setSession((prev) => ({ ...prev, ...updated }))}
         onRevisionConflict={() => loadSession(false)}
-        onForked={() => loadSession(false)}
+        onForked={(draft) => {
+          // 复制出的是一个新的版本：直接打开新草稿（页面按 sessionId 重新挂载），而不是刷新当前版本。
+          if (draft?.session_id && draft.session_id !== sessionId) {
+            navigate(`/word-session/${draft.session_id}`);
+          } else {
+            loadSession(false);
+          }
+        }}
       />
 
       {/* 选段模式提示条 */}
@@ -1588,9 +1612,13 @@ const WordSessionDetailPageContent = () => {
 };
 
 const WordSessionDetailPage = () => {
+  const { sessionId } = useParams();
   return (
     <ErrorBoundary>
-      <WordSessionDetailPageContent />
+      {/* 以 sessionId 作为 key：切换版本（包括导入与复制出的新版本）时整体重新挂载，
+          新版本从初始状态开始加载：不保留上一个版本选中的句子、建议、选段、修改历史面板，
+          docx 预览也按新版本重新渲染，不会先显示上一版的正文。 */}
+      <WordSessionDetailPageContent key={sessionId || 'unknown'} />
     </ErrorBoundary>
   );
 };

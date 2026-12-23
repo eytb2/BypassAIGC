@@ -13,7 +13,7 @@ const MARK_STATES = [
 
 const SCOPES = [
   { value: 'full', title: '全文', desc: '保留当前全文，所有可优化句子重新生成建议' },
-  { value: 'review', title: '复查标记', desc: '保留当前全文，只重新生成带复查标记的句子' },
+  { value: 'review', title: '复查标记', desc: '保留当前全文，只重新生成「待复查」的句子；已复查和跳过的不会重新生成' },
   { value: 'selection', title: '选段', desc: '保留当前全文，只重新生成勾选的句子' },
 ];
 
@@ -33,12 +33,13 @@ function formatRate(value) {
  * - selecting: 是否处于选段模式（用于选段复制）
  * - selectedIds: 选中的句子 id
  * - onToggleSelecting(): 进入 / 退出选段模式
+ * - onToggleSentence(sentenceId): 在选段模式下勾选 / 取消勾选一句（用于句子列表）
  * - onForked(draft): 复制完成后，用新草稿打开
  * - onChanged(session): 信息或锁定状态变化后更新页面
  * - onRevisionConflict(): 遇到版本冲突时刷新页面
  */
 export default function VersionToolbar({
-  session, activeSentenceId, selecting, selectedIds, onToggleSelecting, onForked, onChanged, onRevisionConflict,
+  session, activeSentenceId, selecting, selectedIds, onToggleSelecting, onToggleSentence, onForked, onChanged, onRevisionConflict,
 }) {
   const [metaOpen, setMetaOpen] = useState(false);
   const [forkOpen, setForkOpen] = useState(false);
@@ -49,6 +50,7 @@ export default function VersionToolbar({
   const [busy, setBusy] = useState('');
   const [meta, setMeta] = useState({ check_rate: '', aigc_rate: '', note: '' });
   const [scope, setScope] = useState('full');
+  const [sentenceListOpen, setSentenceListOpen] = useState(false);  // 选段模式下的句子列表
 
   useEffect(() => {
     let cancelled = false;
@@ -64,12 +66,27 @@ export default function VersionToolbar({
     [session.review_marks],
   );
   const markedCount = session.review_marks?.length || 0;
+  // 各范围会重新生成多少句：与后端规则一致。复查范围只算「待复查」，已复查与跳过的只是记录。
+  const pendingMarks = (session.review_marks || []).filter((mark) => (mark.state || 'pending') === 'pending');
+  const settledMarks = markedCount - pendingMarks.length;
+  const allSentences = useMemo(
+    () => (session.paragraphs || []).flatMap((p) => p.sentences || []),
+    [session.paragraphs],
+  );
+  const fullCount = allSentences.filter((s) => s.needs_mod && String(s.original_text || '').trim()).length;
+  const pendingByScope = {
+    full: fullCount,
+    review: pendingMarks.filter((mark) => allSentences.some((s) => s.id === mark.sentence_id)).length,
+    selection: selecting ? selectedIds.length : null,
+  };
 
   const run = async (key, task, successMessage) => {
     setBusy(key);
     try {
       const result = await task();
-      if (successMessage) toast.success(successMessage);
+      // 成功提示可以是一段固定文字，也可以根据操作结果生成（传入函数时在操作完成后调用）。
+      const message = typeof successMessage === 'function' ? successMessage(result) : successMessage;
+      if (message) toast.success(message);
       if (result) onChanged?.(result);
       return true;
     } catch (err) {
@@ -119,16 +136,21 @@ export default function VersionToolbar({
       toast('请在左侧文档中勾选需要重新生成的句子', { icon: '✏️' });
       return;
     }
+    let draft = null;
     const ok = await run('fork', async () => {
       const { data } = await wordDocsAPI.forkSession(
         session.session_id, scope, scope === 'selection' ? selectedIds : null,
       );
-      return data;
-    }, '已复制为新草稿，正在重新生成建议');
+      draft = data;
+      // 不把新草稿合并进当前版本的状态：它是另一个版本，由 onForked 打开。
+      return null;
+    }, () => (draft?.total_to_process > 0
+      ? `已复制为新草稿，正在为 ${draft.total_to_process} 句重新生成建议`
+      : '已复制为新草稿（没有需要重新生成的句子）'));
     if (ok) {
       setForkOpen(false);
       onToggleSelecting?.(false);
-      onForked?.(null);
+      onForked?.(draft);
     }
   };
 
@@ -192,9 +214,43 @@ export default function VersionToolbar({
             </button>
             <button type="button" onClick={() => onToggleSelecting?.(false)}
               className="rounded-lg px-2 py-1 text-gray-500 hover:bg-gray-200">取消选择</button>
+            <button type="button" onClick={() => setSentenceListOpen((value) => !value)}
+              className={`rounded-lg px-2 py-1 hover:bg-gray-200 ${sentenceListOpen ? 'bg-gray-200 text-gray-900' : 'text-gray-600'}`}>
+              {sentenceListOpen ? '收起句子列表' : '从列表中选择'}
+            </button>
           </span>
         )}
       </div>
+
+      {/* 选段模式的句子列表：正文中只有标红或标绿的句子可以点击，这里列出全文的每一句，
+          因此没有标色的句子也可以勾选。与在正文中勾选使用同一份已选列表。 */}
+      {selecting && sentenceListOpen && (
+        <div className="max-h-64 overflow-y-auto border-b border-gray-100 bg-white px-3 py-2">
+          <p className="mb-1.5 text-[12px] text-gray-500">
+            勾选需要重新生成建议的句子（包括没有标色的句子）。未勾选的句子会原样保留。
+          </p>
+          <ul className="space-y-0.5">
+            {allSentences.map((sentence) => {
+              const text = sentence.current_text || sentence.original_text || '';
+              if (!text.trim()) return null;
+              const checked = selectedIds.includes(sentence.id);
+              return (
+                <li key={sentence.id}>
+                  <label className={`flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1 text-[12px] hover:bg-gray-50 ${checked ? 'bg-blue-50/60' : ''}`}>
+                    <input type="checkbox" className="mt-0.5 h-3.5 w-3.5 text-ios-blue" checked={checked}
+                      onChange={() => onToggleSentence?.(sentence.id)} />
+                    <span className={`min-w-0 flex-1 truncate ${checked ? 'text-gray-900' : 'text-gray-700'}`} title={text}>
+                      {sentence.is_applied && <span className="mr-1 rounded bg-emerald-100 px-1 text-[11px] text-emerald-700">已改</span>}
+                      {!sentence.is_applied && sentence.needs_mod && <span className="mr-1 rounded bg-red-100 px-1 text-[11px] text-red-700">待改</span>}
+                      {text}
+                    </span>
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
 
       {imports.length > 0 && (
         <div className="border-b border-gray-100 bg-white px-3 py-1.5 text-[12px] text-gray-600">
@@ -205,6 +261,7 @@ export default function VersionToolbar({
               {record.filename}
               <span className="text-gray-400">
                 （新增 {record.counts?.added ?? 0} · 删除 {record.counts?.removed ?? 0} · 修改 {record.counts?.modified ?? 0}）
+                {record.limited_blocks > 0 && <span className="text-amber-700">· 含 {record.limited_blocks} 处未能逐句对应的大范围改写</span>}
               </span>
             </span>
           ))}
@@ -348,7 +405,19 @@ export default function VersionToolbar({
             </div>
             <p className="mt-3 flex items-start gap-1.5 rounded-lg bg-blue-50 p-2 text-[12px] text-blue-800">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 flex-none" />
-              复制后会在后台为所选句子重新生成建议，这会调用模型。原版本保持不变。
+              {(() => {
+                const count = pendingByScope[scope];
+                if (count === null) return '点击「去正文中选择句子」后，在文档中勾选需要重新生成的句子。只有勾选的句子会调用模型，原版本保持不变。';
+                if (count === 0) {
+                  if (scope === 'review' && settledMarks > 0) {
+                    return `没有「待复查」的句子：${settledMarks} 处标记是已复查或跳过的状态，不会重新生成。新草稿会直接完成，不调用模型。`;
+                  }
+                  return '没有需要重新生成的句子。新草稿会直接完成，不调用模型。';
+                }
+                const extra = scope === 'review' && settledMarks > 0
+                  ? `另外 ${settledMarks} 处已复查或跳过的标记不会重新生成。` : '';
+                return `复制后会在后台为 ${count} 句重新生成建议，这会调用模型；其余句子原样保留。${extra}原版本保持不变。`;
+              })()}
             </p>
             <div className="mt-5 flex justify-end gap-2">
               <button type="button" onClick={() => setForkOpen(false)}

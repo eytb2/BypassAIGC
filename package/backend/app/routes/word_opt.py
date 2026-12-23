@@ -14,6 +14,8 @@ from app.models.models import User
 from app.config import settings
 from app.services.ai_service import AIService
 from app.services import word_opt_service
+from app.services.word_identity import owner_key_of, session_owned_by_identity, verify_session_owner
+from fastapi.concurrency import run_in_threadpool
 from app.services.word_opt_service import (
     parse_docx_to_session,
     get_session,
@@ -35,6 +37,7 @@ router = APIRouter(prefix="/word-opt", tags=["word-optimization"])
 class GenerateSuggestionRequest(BaseModel):
     sentence_id: str
     force: Optional[bool] = False
+    expect_revision: Optional[int] = None
 
 
 class ApplySuggestionRequest(BaseModel):
@@ -47,6 +50,16 @@ class ApplySuggestionRequest(BaseModel):
 class RestoreSentenceRequest(BaseModel):
     sentence_id: str
     expect_revision: Optional[int] = None
+
+
+def json_response(data, status_code: int = 200) -> JSONResponse:
+    """直接序列化为 JSON 响应。
+
+    会话包含成千上万个嵌套的句子对象；让 FastAPI 逐个对象做类型转换，在 6000 句的文档上
+    实测需要约 0.4 秒（调用 jsonable_encoder 一百万次以上），而直接序列化只需 0.07 秒，
+    输出完全相同。会话数据都是 JSON 兼容的基本类型（由 json.load 读入）。
+    """
+    return JSONResponse(content=data, status_code=status_code)
 
 
 def is_admin_user(user: User) -> bool:
@@ -72,7 +85,8 @@ def get_user_word_session(
         raise HTTPException(status_code=404, detail="会话不存在")
 
     is_admin = is_admin_user(user)
-    if not is_admin and session.get("user_id") != user.id:
+    if not is_admin and not verify_session_owner(session, user):
+        # 账号被删除后 id 可能被新账号复用：按稳定账号身份校验，而不只比较 user_id。
         raise HTTPException(status_code=404, detail="会话不存在或无权访问")
 
     return session, user
@@ -132,12 +146,15 @@ async def upload_docx(
         tmp_path = tmp.name
 
     try:
-        session_data = parse_docx_to_session(
+        # 解析 docx 是同步的文件与 XML 处理：放到线程池中执行，不阻塞其他请求。
+        session_data = await run_in_threadpool(
+            parse_docx_to_session,
             tmp_path,
             file.filename,
             processing_mode=mode,
             user_id=user_id,
-            user_email=user_email
+            user_email=user_email,
+            owner_key=owner_key_of(user),
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Word 文档解析失败: {str(e)}")
@@ -165,7 +182,7 @@ async def upload_docx(
         sha256 = fingerprint.file_sha256(os.path.join(word_opt_service.DATA_DIR, session_data["session_id"], "original.docx"))
         session_data["precheck"] = docs.precheck_upload(
             user_id, file.filename, session_data["paragraphs"], sha256=sha256,
-            exclude_session_id=session_data["session_id"])
+            exclude_session_id=session_data["session_id"], owner_key=owner_key_of(user))
         return session_data
 
     # 旧流程：直接登记为独立文档并开始生成。
@@ -224,7 +241,7 @@ async def get_word_session_progress(
 async def get_word_session(session_and_user: tuple = Depends(get_user_word_session)):
     """获取会话当前状态与文档数据"""
     session, _ = session_and_user
-    return session
+    return json_response(session)
 
 
 @router.post("/session/{session_id}/retry")
@@ -244,53 +261,29 @@ async def generate_suggestion_for_sentence(
     req: GenerateSuggestionRequest,
     session_and_user: tuple = Depends(get_user_word_session)
 ):
-    """按需为特定句子生成 3 条修改建议"""
-    session, _ = session_and_user
-    session_id = session["session_id"]
+    """按需为特定句子生成 3 条修改建议。
 
-    mode = session.get("processing_mode", "paper_polish_enhance")
-
-    target_sentence = None
-    target_context = ""
-
-    for p in session["paragraphs"]:
-        for s in p["sentences"]:
-            if s["id"] == req.sentence_id:
-                target_sentence = s
-                target_context = p["original_text"]
-                break
-        if target_sentence:
-            break
-
-    if not target_sentence:
-        raise HTTPException(status_code=404, detail=f"未找到句子: {req.sentence_id}")
-
-    # 若未要求强制重生成且已缓存建议则直接返回
-    if not req.force and target_sentence.get("suggestions") and len(target_sentence["suggestions"]) >= 3:
-        return {
-            "sentence_id": req.sentence_id,
-            "reason": target_sentence.get("reason"),
-            "suggestions": target_sentence["suggestions"]
-        }
-
-    ai_service = AIService(
-        model=settings.POLISH_MODEL,
-        api_key=settings.POLISH_API_KEY,
-        base_url=settings.POLISH_BASE_URL
-    )
-
+    以这句话当前使用的文字为对象，带上当前段落文字、有界的修改历史与用户备注，
+    与后台重新生成使用同一套输入。已有完整建议且未要求换一批时不调用模型。
+    """
+    existing, _ = session_and_user
+    session_id = existing["session_id"]
     try:
-        res = await generate_3_suggestions(target_sentence["original_text"], target_context, ai_service, mode=mode)
+        updated = await word_opt_service.regenerate_sentence(
+            session_id, req.sentence_id, force=req.force, expect_revision=req.expect_revision)
     except ValueError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    updated = merge_suggestions(session_id, {req.sentence_id: res}, overwrite=True)
-    if not updated:
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=f"未找到句子: {req.sentence_id}") from exc
+    except Exception as exc:
+        raise rethrow_edit_error(exc, "生成建议失败") from exc
+    if updated is None:
         raise HTTPException(status_code=404, detail="会话已删除")
     target_sentence = next(s for p in updated["paragraphs"] for s in p["sentences"] if s["id"] == req.sentence_id)
 
     return {
         "sentence_id": req.sentence_id,
-        "reason": target_sentence["reason"],
+        "reason": target_sentence.get("reason"),
         "suggestions": target_sentence["suggestions"]
     }
 
@@ -410,7 +403,8 @@ async def list_word_sessions(
         all_users = db.query(User).all()
         user_dict = {u.id: {"email": u.email, "is_admin": getattr(u, "is_admin", False)} for u in all_users}
 
-    return list_sessions(user_id=user.id, is_admin=is_admin, user_dict=user_dict, email_filter=email)
+    return list_sessions(user_id=user.id, is_admin=is_admin, user_dict=user_dict, email_filter=email,
+                          owner_key=None if is_admin else owner_key_of(user))
 
 
 @router.delete("/session/{session_id}")
@@ -428,7 +422,8 @@ async def remove_word_session(
         raise HTTPException(status_code=401, detail="无效的卡密")
 
     is_admin = is_admin_user(user)
-    success = delete_session(session_id, user_id=user.id, is_admin=is_admin)
+    success = delete_session(session_id, user_id=user.id, is_admin=is_admin,
+                              owner_key=None if is_admin else owner_key_of(user))
     if not success:
         raise HTTPException(status_code=404, detail="会话不存在或无权删除")
     return {"message": "会话已删除"}

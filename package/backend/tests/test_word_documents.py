@@ -631,7 +631,19 @@ class PrecheckLifecycleTests(unittest.TestCase):
         self.tmp = self.api.upload("KEY_ALICE", "预检中的文档.docx", build_docx(BODY))["session_id"]
 
     def listing_status(self, key="KEY_ALICE"):
-        return {s["session_id"]: s for s in word.list_sessions(user_id=self._user_id(key), is_admin=False)}
+        return {s["session_id"]: s for s in word.list_sessions(
+            user_id=self._user_id(key), is_admin=False, owner_key=self._owner_key(key))}
+
+    def _account(self, key):
+        db = SessionLocal()
+        try:
+            return db.query(User).filter(User.card_key == key).first()
+        finally:
+            db.close()
+
+    def _owner_key(self, key):
+        from app.services.word_identity import owner_key_of
+        return owner_key_of(self._account(key))
 
     def _user_id(self, key):
         db = SessionLocal()
@@ -758,20 +770,22 @@ class ExternalImportTests(unittest.TestCase):
         self.assertEqual(records[0]["base_session_id"], self.base_id)
         self.assertEqual(records[0]["counts"]["added"], 2, "开头插入的一段与结尾新增的一段")
         self.assertEqual(records[0]["counts"]["removed"], 1, "被替换掉的结尾一句")
-        self.assertEqual(records[0]["counts"]["same"], 2, "未改动的两句")
+        # 外部文档里的 S1 是最初的原文：它与最近版本这一句的原文相同，因此算作「相同」，
+        # 即使最近版本里这句话已经被改写过。
+        self.assertEqual(records[0]["counts"]["same"], 3, "外部文档保留的三句话")
 
-        # 已确认的修改沿对齐关系带到新版本中对应的那句话上。
+        # 外部文档保留的是原来的写法：以外部文档为准，系统里的修改不再覆盖它。
         paragraph_texts = ["".join(s["current_text"] for s in p["sentences"]) for p in imported["paragraphs"]]
-        # 第 1 段是外部插入的新段落，第 2 段才是那句已被修改过的话。
+        # 第 1 段是外部插入的新段落，第 2 段是外部文档中原样保留的那句话。
         self.assertEqual(paragraph_texts[1], self.INSERTED)
-        self.assertEqual(paragraph_texts[2], self.EDITED_S1)
+        self.assertEqual(paragraph_texts[2], self.S1)
 
         # 新版本的原件就是导入的文件：导出基于它，并带上已确认的修改。
         response = self.api.client.get(f"/api/word-opt/session/{imported['session_id']}/export",
                                       params={"card_key": "KEY_ALICE"})
         exported = docx.Document(io.BytesIO(response.content))
         self.assertEqual([p.text for p in exported.paragraphs][1:],
-                         [self.INSERTED, self.EDITED_S1, self.S2, self.NEW_TAIL])
+                         [self.INSERTED, self.S1, self.S2, self.NEW_TAIL])
 
         # 原版本保持不变。
         original = self.api.get(f"/api/word-opt/session/{self.base_id}", "KEY_ALICE")
@@ -791,7 +805,8 @@ class ExternalImportTests(unittest.TestCase):
         # 原稿中 p1_s0 是第一句话；导入后它的位置编号变成了 p2_s0，而 p1_s0 现在是插入的新段落。
         imported_sentences = [s for p in imported["paragraphs"] for s in p["sentences"]]
         self.assertEqual(imported["paragraphs"][1]["sentences"][0]["current_text"], self.INSERTED)
-        self.assertEqual(imported["paragraphs"][2]["sentences"][0]["current_text"], self.EDITED_S1)
+        # 外部文档保留原来的写法：新版本中这句话以外部文档为准。
+        self.assertEqual(imported["paragraphs"][2]["sentences"][0]["current_text"], self.S1)
 
         carried = self.api.get(f"/api/word-docs/session/{imported_id}/history", "KEY_ALICE",
                                sentence_id="p2_s0")["history"]

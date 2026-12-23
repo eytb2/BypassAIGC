@@ -33,8 +33,9 @@ const SCOPE_OPTIONS = [
  * - onChanged(): 数据发生变化后刷新
  * - onCompare(sessionId): 打开与另一版本的对比
  * - onFork(sessionId, scope): 需要先在正文中选择句子时，由父级处理选段复制
+ * - documents: 本人全部文档（用于「调整关联」把版本移到另一份文档）
  */
-export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, onChanged, onCompare, onFork, embedded = false }) {
+export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, onChanged, onCompare, onFork, documents = [], embedded = false }) {
   const [expanded, setExpanded] = useState(true);
   // embedded：外层已经提供文档名与折叠按钮，面板不再重复显示标题栏。
   const [renaming, setRenaming] = useState(false);
@@ -45,6 +46,8 @@ export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, 
   const [meta, setMeta] = useState({ check_rate: '', aigc_rate: '', note: '' });
   const [forkFor, setForkFor] = useState(null);   // 正在选择复制范围的版本
   const [forkScope, setForkScope] = useState('full');
+  const [moveFor, setMoveFor] = useState(null);       // 正在调整关联的版本
+  const [moveTarget, setMoveTarget] = useState('');
 
   const versions = doc.versions || [];
   const run = async (id, task, successMessage) => {
@@ -107,6 +110,17 @@ export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, 
       await wordDocsAPI.forkSession(forkFor, forkScope);
     }, '已复制为新草稿，正在重新生成建议');
     setForkFor(null);
+  };
+
+  // 调整关联：把这个版本移到另一份文档（它自己的内容与修改历史保持不变）。
+  const otherDocuments = (documents || []).filter((item) => item.document_id !== doc.document_id);
+  const move = async () => {
+    const version = versions.find((item) => item.session_id === moveFor);
+    if (!version || !moveTarget) return;
+    await run(moveFor, async () => {
+      await wordDocsAPI.moveSession(moveFor, moveTarget);
+    }, '已调整关联');
+    setMoveFor(null);
   };
 
   const toggleLock = (version) => run(version.session_id, async () => {
@@ -226,6 +240,12 @@ export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, 
                       <Link2 className="w-3.5 h-3.5" />解除关联
                     </button>
                   )}
+                  <button type="button" disabled={busy || otherDocuments.length === 0}
+                    onClick={() => { setMoveFor(version.session_id); setMoveTarget(''); }}
+                    className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] font-medium text-gray-600 hover:bg-gray-100 disabled:opacity-50"
+                    title={otherDocuments.length === 0 ? '没有其他可以关联的文档' : '把这个版本关联到另一份文档'}>
+                    <Link2 className="w-3.5 h-3.5" />调整关联
+                  </button>
                 </div>
               </li>
             );
@@ -277,6 +297,44 @@ export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, 
               <button type="button" disabled={busyId === metaFor} onClick={saveMeta}
                 className="flex items-center gap-1.5 rounded-xl bg-ios-blue px-5 py-2 text-[13px] font-semibold text-white hover:bg-blue-600 disabled:opacity-60">
                 {busyId === metaFor && <Loader2 className="h-3.5 w-3.5 animate-spin" />}保存
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {moveFor && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl">
+            <div className="mb-1 flex items-center justify-between">
+              <h3 className="text-[15px] font-bold text-gray-900">调整关联</h3>
+              <button type="button" onClick={() => setMoveFor(null)} className="rounded-lg p-1 text-gray-400 hover:bg-gray-100">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mb-3 text-[12px] leading-relaxed text-gray-500">
+              把这个版本移到另一份文档下。版本的内容与修改历史保持不变，只会从当前文档移出。
+            </p>
+            <div className="max-h-64 space-y-1.5 overflow-y-auto">
+              {otherDocuments.map((item) => (
+                <label key={item.document_id}
+                  className={`flex cursor-pointer items-center gap-2.5 rounded-xl border p-3 ${
+                    moveTarget === item.document_id ? 'border-ios-blue bg-blue-50/60' : 'border-gray-200 hover:bg-gray-50'}`}>
+                  <input type="radio" name="move-target" className="h-4 w-4 text-ios-blue"
+                    checked={moveTarget === item.document_id} onChange={() => setMoveTarget(item.document_id)} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[14px] font-semibold text-gray-900">{item.name}</span>
+                    <span className="block text-[12px] text-gray-500">{item.versions?.length || 0} 个版本</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button type="button" onClick={() => setMoveFor(null)}
+                className="rounded-xl bg-gray-100 px-4 py-2 text-[13px] font-semibold text-gray-700 hover:bg-gray-200">取消</button>
+              <button type="button" disabled={busyId === moveFor || !moveTarget} onClick={move}
+                className="rounded-xl bg-ios-blue px-5 py-2 text-[13px] font-semibold text-white hover:bg-blue-600 disabled:opacity-60">
+                {busyId === moveFor && <Loader2 className="mr-1 inline h-3.5 w-3.5 animate-spin" />}调整关联
               </button>
             </div>
           </div>

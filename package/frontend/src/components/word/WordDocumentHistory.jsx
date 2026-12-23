@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
-import { AlertTriangle, ChevronDown, ChevronRight, FileText, History, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, ChevronRight, FileText, History, Loader2, Pencil, RefreshCw, X } from 'lucide-react';
 import { wordDocsAPI } from '../../api';
 import DocumentVersionsPanel from './DocumentVersionsPanel';
 
@@ -60,6 +60,51 @@ export default function WordDocumentHistory({ active, processingIds = [], onOpen
     });
   };
 
+  // 重命名：嵌入模式下的版本面板不显示标题栏，因此改名入口放在这里。
+  const [renamingId, setRenamingId] = useState(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [renaming, setRenaming] = useState(false);
+  const [renameError, setRenameError] = useState('');
+
+  const startRename = (doc) => {
+    setRenameError('');
+    setRenameValue(doc.name || '');
+    setRenamingId(doc.document_id);
+  };
+
+  const cancelRename = () => {
+    if (renaming) return;
+    setRenamingId(null);
+    setRenameError('');
+  };
+
+  const commitRename = async () => {
+    // Enter、失焦与确认按钮都会走到这里：保存进行中时忽略后续触发，避免同一次改名提交两次。
+    if (renaming) return;
+    const doc = documents.find((item) => item.document_id === renamingId);
+    const clean = renameValue.trim();
+    if (!doc) return;
+    if (!clean || clean === (doc.name || '')) {
+      if (!clean) setRenameError('文档名称不能为空');
+      else setRenamingId(null);
+      return;
+    }
+    setRenaming(true);
+    setRenameError('');
+    try {
+      await wordDocsAPI.renameDocument(doc.document_id, clean);
+      toast.success('已重命名');
+      setRenamingId(null);
+      await load(true);
+      onChanged?.();
+    } catch (err) {
+      const detail = err.response?.data?.detail;
+      setRenameError(typeof detail === 'string' ? detail : '重命名失败，请稍后重试');
+    } finally {
+      setRenaming(false);
+    }
+  };
+
   const summary = useMemo(() => {
     const versions = documents.reduce((total, doc) => total + (doc.versions?.length || 0), 0);
     const locked = documents.reduce((total, doc) => total + doc.versions.filter((v) => v.locked).length, 0);
@@ -103,19 +148,59 @@ export default function WordDocumentHistory({ active, processingIds = [], onOpen
         ) : (
           documents.map((doc) => {
             const isCollapsed = collapsed.has(doc.document_id);
+            const isRenaming = renamingId === doc.document_id;
             return (
               <div key={doc.document_id} className="rounded-xl border border-transparent">
-                <button type="button" onClick={() => toggle(doc.document_id)} aria-expanded={!isCollapsed}
-                  className="flex w-full items-center gap-1.5 rounded-lg px-1 py-1 text-left hover:bg-gray-50">
-                  {isCollapsed ? <ChevronRight className="w-4 h-4 flex-none text-gray-400" /> : <ChevronDown className="w-4 h-4 flex-none text-gray-400" />}
-                  <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-gray-700" title={doc.name}>
-                    <History className="mr-1 inline h-3.5 w-3.5 text-ios-gray" />{doc.name}
-                  </span>
-                  <span className="flex-none text-[11px] text-ios-gray/70">{doc.versions?.length || 0} 个版本</span>
-                </button>
+                <div className="flex items-center gap-1">
+                  <button type="button" onClick={() => toggle(doc.document_id)} aria-expanded={!isCollapsed}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1 py-1 text-left hover:bg-gray-50">
+                    {isCollapsed ? <ChevronRight className="w-4 h-4 flex-none text-gray-400" /> : <ChevronDown className="w-4 h-4 flex-none text-gray-400" />}
+                    <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-gray-700" title={doc.name}>
+                      <History className="mr-1 inline h-3.5 w-3.5 text-ios-gray" />{doc.name}
+                    </span>
+                    <span className="flex-none text-[11px] text-ios-gray/70">{doc.versions?.length || 0} 个版本</span>
+                  </button>
+                  {isRenaming ? (
+                    <>
+                      <button type="button" disabled={renaming} onClick={commitRename} title="保存名称（Enter）"
+                        className="flex-none rounded-md p-1 text-emerald-700 hover:bg-emerald-50 disabled:opacity-50">
+                        {renaming ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                      </button>
+                      <button type="button" disabled={renaming} onClick={cancelRename} title="取消（Esc）"
+                        className="flex-none rounded-md p-1 text-gray-500 hover:bg-gray-100 disabled:opacity-50">
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  ) : (
+                    <button type="button" onClick={() => startRename(doc)} title="重命名文档" aria-label={`重命名文档 ${doc.name}`}
+                      className="flex-none rounded-md p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-700">
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+                {isRenaming && (
+                  <div className="px-1 pb-1 pt-0.5">
+                    <input autoFocus value={renameValue} maxLength={120} disabled={renaming}
+                      onChange={(event) => setRenameValue(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') { event.preventDefault(); commitRename(); }
+                        if (event.key === 'Escape') { event.preventDefault(); cancelRename(); }
+                      }}
+                      onBlur={() => {
+                        if (renamingId !== doc.document_id || renaming) return;
+                        // 名称没有变化：只关闭输入框；有变化：保存。
+                        if (renameValue.trim() === (doc.name || '')) cancelRename();
+                        else commitRename();
+                      }}
+                      placeholder="文档名称"
+                      className="w-full rounded-lg border border-ios-blue/50 px-2 py-1 text-[13px] text-black outline-none" />
+                    {renameError && <p className="mt-1 text-[12px] text-red-600">{renameError}</p>}
+                  </div>
+                )}
                 {!isCollapsed && (
                   <DocumentVersionsPanel
                     document={doc}
+                    documents={documents}
                     onOpen={onOpen}
                     onChanged={onChanged}
                     onCompare={(sessionId) => onCompare?.(doc, sessionId)}

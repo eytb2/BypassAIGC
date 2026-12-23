@@ -15,6 +15,8 @@ from app.database import get_db
 from app.models.models import User
 from app.services import word_docs_service as docs
 from app.services import word_edit_service as edit
+from app.services.word_identity import owner_key_of, verify_session_owner
+from fastapi.concurrency import run_in_threadpool
 from app.services import word_import_service as imports
 from app.services.word_opt_service import get_session
 from app.services import word_version_service as version
@@ -47,7 +49,10 @@ def _translate(exc: Exception) -> HTTPException:
 async def list_documents(card_key: Optional[str] = Query(None), db: Session = Depends(get_db)):
     """工作台：按稳定 document_id 归类的文档列表（含版本、锁定与元数据）。"""
     user = _current_user(card_key, db)
-    return docs.list_documents(user.id)
+    # 首次访问会把旧会话归入文档并生成正文指纹，长文档可能需要几秒：
+    # 整体放到线程池中执行，不阻塞其他请求。归集过程要取登记锁与会话锁，
+    # 因此整个调用都在同一个工作线程内完成，锁由获取它的线程释放。
+    return await run_in_threadpool(docs.list_documents, user.id, owner_key_of(user))
 
 
 @router.patch("/documents/{document_id}")
@@ -55,7 +60,7 @@ async def rename_document(document_id: str, body: dict, card_key: Optional[str] 
                           db: Session = Depends(get_db)):
     user = _current_user(card_key, db)
     try:
-        return docs.rename_document(user.id, document_id, body.get("name", ""))
+        return docs.rename_document(user.id, document_id, body.get("name", ""), owner_key_of(user))
     except Exception as exc:
         raise _translate(exc) or HTTPException(status_code=500, detail="重命名失败")
 
@@ -66,9 +71,19 @@ class LinkRequest(BaseModel):
 
 
 
+def _is_admin(user: User) -> bool:
+    return bool(getattr(user, "is_admin", False) or user.card_key == "AIGC888888")
+
+
 def _owns(session: Dict, user: User) -> bool:
-    return bool(getattr(user, "is_admin", False) or user.card_key == "AIGC888888"
-                or session.get("user_id") == user.id)
+    """会话是否可被当前账号访问：管理员可代为操作，普通用户必须是会话的所有者。
+
+    所有者按稳定账号身份判断（见 word_identity）：账号被删除后 id 可能被新账号复用，
+    只比较 user_id 会让新账号读到被删除账号的数据。
+    """
+    if _is_admin(user):
+        return True
+    return verify_session_owner(session, user)
 
 
 def _require_owned(session_id: str, user: User) -> None:
@@ -85,10 +100,13 @@ def _owner_of(session_id: str, user: User) -> int:
     管理员可以代为操作别人的会话，但登记（文档、版本、历史）始终记在会话所有者名下，
     这样管理员的文档不会与普通用户的会话串联。
     """
-    from app.services.word_docs_service import _owner_id
     from app.services.word_opt_service import get_session
+    from app.services.word_docs_service import _owner_id
     _require_owned(session_id, user)
-    return _owner_id(get_session(session_id))
+    session = get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="会话不存在或无权访问")
+    return _owner_id(session)
 
 
 @router.post("/session/{session_id}/link")
@@ -150,7 +168,7 @@ async def unlink_session(session_id: str, card_key: Optional[str] = Query(None),
     user = _current_user(card_key, db)
     _require_owned(session_id, user)
     try:
-        return docs.unlink_session(_owner_of(session_id, user), session_id)
+        return docs.unlink_session(_owner_of(session_id, user), session_id, owner_key_of(user))
     except Exception as exc:
         raise _translate(exc) or HTTPException(status_code=500, detail="解除关联失败")
 
@@ -259,47 +277,28 @@ def _original_hash(session_id: str) -> Optional[str]:
 
 
 def _related_history(session_id: str, session: Dict, sentence_id: Optional[str], user) -> List[Dict]:
-    """同一文档中“同一句话”在其他版本里的修改历史，每条带上来源版本。"""
-    document_id = session.get("document_id")
-    if not document_id or not sentence_id:
+    """同一句话在其他版本里的修改历史，每条带上来源版本。
+
+    “同一句话”沿版本之间的关系查找，而不是按句子编号去猜（见 word_relations）：
+    - 导入的版本按导入时保存的逐句对应关系找到来源版本中的那句话；
+    - 复制出的草稿保留来源版本的全文与段落结构，编号相同的句子是同一句话；
+    - 两个方向都会查找，因此从最早的版本也能看到之后版本里对同一句话的修改。
+    关系只在同一位所有者的同一份文档内有效；已经删除的版本会被跳过。
+    """
+    if not session.get("document_id") or not sentence_id:
         return []
-    document = docs.get_document(_owner_of(session_id, user), document_id)
-    if not document:
-        return []
-    own_hash = _original_hash(session_id)
+    from app.services.word_relations import related_sentences
     found: List[Dict] = []
-    seen = set()
-
-    # 1) 导入的版本：沿对齐关系找到来源版本中的那句话。
-    pending = list(imports.linked_sentence_ids(session_id, sentence_id))
-    while pending:
-        other_id, other_sentence = pending.pop(0)
-        if other_id in seen:
-            continue
-        seen.add(other_id)
-        _require_owned(other_id, user)
-        found.extend((other_id, entry) for entry in edit.read_history(other_id, other_sentence))
-        other = get_session(other_id)
-        if other:
-            pending.extend(imports.linked_sentence_ids(other_id, other_sentence))
-
-    # 2) 基于同一份原件的版本：编号相同的句子就是同一句话。
-    for version in document.get("versions", []):
-        other_id = version["session_id"]
-        if other_id == session_id or other_id in seen:
+    for other_id, other_sentence in related_sentences(session_id, sentence_id):
+        if other_id == session_id:
             continue
         _require_owned(other_id, user)
-        if _original_hash(other_id) != own_hash:
-            continue
-        seen.add(other_id)
-        found.extend((other_id, entry) for entry in edit.read_history(other_id, sentence_id))
-
-    result = []
-    for other_id, entry in found:
-        item = dict(entry)
-        item["session_id"] = other_id
-        result.append(item)
-    return result
+        for entry in edit.read_history(other_id, other_sentence):
+            item = dict(entry)
+            item["session_id"] = other_id
+            item["sentence_id"] = other_sentence
+            found.append(item)
+    return found
 
 
 class AdoptOldRequest(BaseModel):
@@ -338,7 +337,11 @@ async def compare_versions(session_id: str, other: Optional[str] = Query(None),
     _require_owned(other, user)
     if other == session_id:
         raise HTTPException(status_code=400, detail="请选择两个不同的版本")
-    result = compare_sessions(get_session(other), get_session(session_id))
+    old_session, new_session = get_session(other), get_session(session_id)
+    if not old_session or not new_session:
+        raise HTTPException(status_code=404, detail="版本不存在")
+    # 逐句对齐是纯计算且可能较慢（长文档可达数秒）：放到线程池中执行，不阻塞其他请求。
+    result = await run_in_threadpool(compare_sessions, old_session, new_session)
     result["old_session_id"] = other
     result["new_session_id"] = session_id
     return result
@@ -364,7 +367,8 @@ async def discard_precheck(req: DiscardPrecheckRequest, card_key: Optional[str] 
     if not session.get("pending_link"):
         raise HTTPException(status_code=409, detail="该版本已确认关联，不能作为临时上传删除")
     from app.services.word_opt_service import delete_session
-    delete_session(req.session_id, user_id=user.id, is_admin=is_admin_user(user))
+    delete_session(req.session_id, user_id=user.id, is_admin=is_admin_user(user),
+                   owner_key=None if is_admin_user(user) else owner_key_of(user))
     return {"discarded": req.session_id}
 
 
@@ -397,7 +401,8 @@ async def import_document(req: ImportRequest, background_tasks: BackgroundTasks,
         req.note = req.note.strip()[:120]
     owner = _owner_of(req.source_session_id, user)
     try:
-        imported = imports.import_document(
+        imported = await run_in_threadpool(
+            imports.import_document,
             req.source_session_id, owner, req.upload_session_id,
             uploaded.get("original_filename") or uploaded.get("filename") or "导入文档.docx",
             note=req.note or None)

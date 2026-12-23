@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, memo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, memo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import {
@@ -264,6 +264,19 @@ const WorkspacePage = () => {
   const [isUploadingWord, setIsUploadingWord] = useState(false);
   const [precheck, setPrecheck] = useState(null);      // 等待用户确认的上传 { sessionId, filename, result }
   const [linking, setLinking] = useState(false);        // 正在确认关联
+  // 正在等待确认的上传：取消与提交都通过它取会话 id，避免其中一方拿到过期的上传。
+  const precheckRef = useRef(null);
+  useEffect(() => { precheckRef.current = precheck; }, [precheck]);
+  const [precheckDocuments, setPrecheckDocuments] = useState([]);
+  useEffect(() => {
+    // 上传确认期间需要本人全部文档的列表（手动关联时可以选择任何一个），仅在需要时加载。
+    if (!precheck || precheckDocuments.length) return;
+    let cancelled = false;
+    wordDocsAPI.listDocuments()
+      .then(({ data }) => { if (!cancelled) setPrecheckDocuments(Array.isArray(data) ? data : []); })
+      .catch(() => { if (!cancelled) setPrecheckDocuments([]); });
+    return () => { cancelled = true; };
+  }, [precheck]);
   const [wordHistoryView, setWordHistoryView] = useState('documents'); // documents: 按文档；sessions: 按会话
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
   const [compareFor, setCompareFor] = useState(null);   // 发起对比的文档与版本 { doc, sessionId }
@@ -360,34 +373,48 @@ const WorkspacePage = () => {
   };
 
   // 取消上传：删除这次预检产生的临时会话。
+  // 提交开始后（linking）不再执行取消：此时临时上传正在被登记为正式版本，删除会把刚保存的版本删掉。
   const handleCancelPrecheck = async () => {
-    const { sessionId } = precheck || {};
+    if (linking) return;
+    const current = precheckRef.current;
+    precheckRef.current = null;
     setPrecheck(null);
+    setPrecheckDocuments([]);
+    const sessionId = current?.sessionId;
     if (!sessionId) return;
     try {
       await wordDocsAPI.discardPrecheck(sessionId);
     } catch (err) {
-      console.error('清理临时上传失败:', err);
+      // 已被确认关联或已被删除的临时上传不能再丢弃，这是正常情况，不需要提示。
+      if (err.response?.status !== 404 && err.response?.status !== 409) console.error('清理临时上传失败:', err);
     }
   };
 
   // 用户确认后：关联到已有文档或保存为独立文档；只有此时才开始生成建议。
   const handleConfirmPrecheck = async ({ documentId, parentSessionId, openExisting, sessionId: existingSessionId }) => {
-    const { sessionId } = precheck;
+    // 取当前等待确认的那次上传；已经开始提交时忽略重复的提交。
+    const current = precheckRef.current;
+    if (linking || !current) return;
+    const { sessionId } = current;
     try {
       setLinking(true);
       if (openExisting) {
         // 内容完全相同：直接打开已有版本，并清理这次上传。
         await wordDocsAPI.discardPrecheck(sessionId).catch(() => {});
+        precheckRef.current = null;
         setPrecheck(null);
+        setPrecheckDocuments([]);
         navigate(`/word-session/${existingSessionId}`);
         return;
       }
       toast.loading('正在保存并开始生成建议...', { id: 'word-link' });
       await wordDocsAPI.confirmLink(sessionId, documentId, parentSessionId);
+      precheckRef.current = null;
       setPrecheck(null);
+      setPrecheckDocuments([]);
       toast.success('已保存，正在进入在线文档...', { id: 'word-link' });
       navigate(`/word-session/${sessionId}`);
+      loadWordSessions();
     } catch (err) {
       console.error('确认关联失败:', err);
       toast.error(err.response?.data?.detail || '保存失败，请重试', { id: 'word-link' });
@@ -1192,8 +1219,11 @@ const WorkspacePage = () => {
       {/* 上传确认：预检只提供建议，是否关联由用户决定 */}
       {precheck && (
         <UploadConfirmDialog
+          key={precheck.sessionId}
+          sessionId={precheck.sessionId}
           precheck={precheck.result}
           filename={precheck.filename}
+          documents={precheckDocuments}
           busy={linking}
           onConfirm={handleConfirmPrecheck}
           onCancel={handleCancelPrecheck}
