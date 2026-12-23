@@ -243,26 +243,21 @@ code {
   box-shadow: 0 0 8px rgba(16, 185, 129, 0.3) !important;
 }
 
-/* 核心优化：当前活动焦点句（强烈视觉锚点，带持续柔和呼吸光圈与定位聚焦） */
+/* 定位当前句时保留待修改的红色和已采纳的绿色。 */
 .docx-aigc-mark.docx-aigc-active {
-  outline: 2.5px solid #2563eb !important;
+  outline: 2px solid currentColor !important;
   outline-offset: 1.5px;
-  background-color: #fef9c3 !important; /* 柔和金黄高亮底色，瞬间抓住视线 */
-  color: #1e3a8a !important;
-  font-weight: 700 !important;
   border-radius: 4px !important;
   position: relative;
   z-index: 20;
-  animation: aigc-active-pulse 2s ease-in-out infinite;
 }
 
-@keyframes aigc-active-pulse {
-  0%, 100% {
-    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.6);
-  }
-  50% {
-    box-shadow: 0 0 0 8px rgba(37, 99, 235, 0), 0 0 12px rgba(37, 99, 235, 0.35);
-  }
+/* 蓝色与右侧当前选中的方案对应，仅表示临时预览。 */
+.docx-aigc-mark.docx-aigc-preview,
+.docx-aigc-mark.docx-aigc-preview:hover {
+  color: #1d4ed8 !important;
+  background-color: #dbeafe !important;
+  border-bottom: 2px dashed #60a5fa !important;
 }
 
 /* 词级 Diff 对比高亮 */

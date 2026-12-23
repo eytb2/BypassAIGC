@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef, Component } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, Component } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import {
@@ -84,9 +84,12 @@ function computeTokenDiff(oldText, newText) {
 // 安全跨节点文本包裹器（高精度匹配 Word runs 分片文本，优先复用避免全量重建）
 function wrapRangeInElement(parentEl, searchText, sentence, onSelect, isSweep = false, offset = 0) {
   // 如果已存在该句子的 mark 标签，直接增量就地更新，杜绝 DOM 重构抖动
+  const title = sentence.is_applied ? '已采纳修改 (点击可切换重新采纳)' : '待修改标红 (点击查看 3 条 AI 润色建议)';
   const existingMark = parentEl.querySelector(`[data-sentence-id="${sentence.id}"]`);
   if (existingMark) {
-    existingMark.textContent = sentence.current_text || sentence.original_text;
+    const savedText = sentence.current_text || sentence.original_text;
+    if (existingMark.textContent !== savedText) existingMark.textContent = savedText;
+    existingMark.title = title;
     existingMark.className = sentence.is_applied
       ? 'docx-aigc-mark docx-aigc-applied'
       : 'docx-aigc-mark docx-aigc-need-mod';
@@ -139,9 +142,7 @@ function wrapRangeInElement(parentEl, searchText, sentence, onSelect, isSweep = 
         setTimeout(() => mark.classList.remove('docx-aigc-sweep'), 1000);
       }
       mark.setAttribute('data-sentence-id', sentence.id);
-      mark.title = sentence.is_applied
-        ? '已采纳修改 (点击可切换重新采纳)'
-        : '待修改标红 (点击查看 3 条 AI 润色建议)';
+      mark.title = title;
       mark.onclick = (e) => {
         e.stopPropagation();
         onSelect(sentence.id, e);
@@ -216,7 +217,7 @@ const WordSessionDetailPageContent = () => {
   // 交互与AI建议状态
   const [selectedSentenceId, setSelectedSentenceId] = useState(null);
   const [selectedParagraphIndex, setSelectedParagraphIndex] = useState(null);
-  const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState(0);
+  const [choice, setChoice] = useState(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
   const [customText, setCustomText] = useState('');
@@ -388,9 +389,42 @@ const WordSessionDetailPageContent = () => {
     return null;
   }, [session, selectedSentenceId]);
 
+  // 选择仅在当前句、当前正文和当前批次的建议内有效。进度轮询不会改变选择。
+  const sentence = selectedSentenceData?.sentence;
+  const savedText = sentence?.current_text || sentence?.original_text;
+  const candidate = sentence?.suggestions?.[choice?.index];
+  const selectedSuggestion = choice && choice.sentenceId === selectedSentenceId &&
+    choice.savedText === savedText && choice.text === candidate?.text ? candidate : null;
+  const alreadyApplied = sentence?.is_applied && selectedSuggestion?.text === savedText;
+  const previewText = alreadyApplied ? null : selectedSuggestion?.text;
+
+  const selectSuggestion = useCallback((index) => {
+    const suggestion = sentence?.suggestions?.[index];
+    if (!suggestion || isApplying || isGenerating) return;
+    setIsCustomMode(false);
+    setChoice({ sentenceId: sentence.id, index, text: suggestion.text, savedText });
+
+    // 仅主动选择方案时定位，后台刷新进度时不打断阅读。
+    const mark = docxContainerRef.current?.querySelector(`mark[data-sentence-id="${sentence.id}"]`);
+    const viewport = scrollContainerRef.current?.getBoundingClientRect();
+    const bounds = mark?.getBoundingClientRect();
+    if (viewport && bounds && (bounds.bottom < viewport.top || bounds.top > viewport.bottom)) {
+      mark.scrollIntoView({ block: 'center' });
+    }
+  }, [sentence, savedText, isApplying, isGenerating]);
+
+  const toggleCustomMode = useCallback(() => {
+    if (!isCustomMode) {
+      setCustomText(selectedSuggestion?.text || savedText || '');
+      setChoice(null);
+    }
+    setIsCustomMode(!isCustomMode);
+  }, [isCustomMode, selectedSuggestion, savedText]);
+
   // 3. 调用大模型生成 3 条修改建议 (useCallback 化，避免 stale closure)
   const handleGenerateSuggestions = useCallback(async (sentenceId, force = false) => {
     try {
+      setChoice(null);
       setIsGenerating(true);
       const res = await wordOptAPI.generateSuggestion(sessionId, sentenceId, force);
       setSession(prev => {
@@ -418,24 +452,11 @@ const WordSessionDetailPageContent = () => {
     }
   }, [sessionId]);
 
-  // 4. 当选中的句子变化时，同步建议索引与自定义输入
+  // 4. 翻句后不预选方案，返回上一句也不恢复未采纳的预览。
   useEffect(() => {
+    setChoice(null);
     if (!selectedSentenceData) return;
     const { sentence } = selectedSentenceData;
-    // 默认高亮已采纳的那一条建议（如果有）
-    if (sentence.is_applied && Array.isArray(sentence.suggestions)) {
-      const appliedIdx = sentence.suggestions.findIndex(
-        cand => cand.id === sentence.selected_suggestion_id || cand.text === sentence.current_text
-      );
-      if (appliedIdx >= 0) {
-        setSelectedSuggestionIndex(appliedIdx);
-      } else {
-        setSelectedSuggestionIndex(0);
-      }
-    } else {
-      setSelectedSuggestionIndex(0);
-    }
-
     setIsCustomMode(false);
     setCustomText('');
 
@@ -496,7 +517,9 @@ const WordSessionDetailPageContent = () => {
       container.querySelector(`[data-sentence-id="${id}"]`)?.classList.add('docx-aigc-picked');
     }
 
-    // 重新应用活动句的脉冲高亮样式
+    justAppliedIdRef.current = null;
+
+    // 恢复当前句的定位边框
     if (selectedSentenceIdRef.current) {
       const activeEl = container.querySelector(`[data-sentence-id="${selectedSentenceIdRef.current}"]`);
       if (activeEl) {
@@ -571,11 +594,29 @@ const WordSessionDetailPageContent = () => {
     }
   }, [loading, session, renderDocxDocument]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (docxRenderedRef.current && session) {
       highlightSentencesInDocxDOM(session);
     }
   }, [session, highlightSentencesInDocxDOM]);
+
+  // 只临时替换 Word 标记内的节点。切换方案、翻句或刷新会话时先还原原有排版，
+  // 再由上面的标注逻辑写入最新已保存的正文，预览不进入会话和导出数据。
+  useLayoutEffect(() => {
+    if (!previewText || isDocxRendering) return;
+    const mark = docxContainerRef.current?.querySelector(`mark[data-sentence-id="${selectedSentenceId}"]`);
+    if (!mark) return;
+    const nodes = Array.from(mark.childNodes);
+    const title = mark.title;
+    mark.replaceChildren(previewText);
+    mark.classList.add('docx-aigc-preview');
+    mark.title = '方案预览 · 未保存';
+    return () => {
+      mark.replaceChildren(...nodes);
+      mark.classList.remove('docx-aigc-preview');
+      mark.title = title;
+    };
+  }, [selectedSentenceId, previewText, session, isDocxRendering]);
 
   // 7. 翻阅操作 (Next / Prev)
   const handleNext = useCallback(() => {
@@ -596,8 +637,7 @@ const WordSessionDetailPageContent = () => {
 
   // 8. 确认采纳/切换选中的建议修改
   const handleApply = useCallback(async () => {
-    if (!selectedSentenceData) return;
-    const { sentence } = selectedSentenceData;
+    if (!sentence || session.locked || isApplying || isGenerating) return;
 
     let targetText = '';
     let suggestionId = null;
@@ -609,40 +649,23 @@ const WordSessionDetailPageContent = () => {
       }
       targetText = customText.trim();
     } else {
-      if (!sentence.suggestions || sentence.suggestions.length === 0) {
-        toast.error('暂无可用建议');
-        return;
-      }
-      const chosen = sentence.suggestions[selectedSuggestionIndex];
-      targetText = chosen.text;
-      suggestionId = chosen.id;
+      if (!selectedSuggestion || alreadyApplied) return;
+      targetText = selectedSuggestion.text;
+      suggestionId = selectedSuggestion.id;
     }
 
     try {
       setIsApplying(true);
-      justAppliedIdRef.current = sentence.id;
-
-      // 实时给对应 DOM mark 加扫光动效并更新文字
-      if (docxContainerRef.current) {
-        const mark = docxContainerRef.current.querySelector(`[data-sentence-id="${sentence.id}"]`);
-        if (mark) {
-          mark.textContent = targetText;
-          mark.className = 'docx-aigc-mark docx-aigc-applied docx-aigc-active docx-aigc-sweep';
-          mark.title = '已采纳修改 (点击可切换重新采纳)';
-          setTimeout(() => {
-            mark.classList.remove('docx-aigc-sweep');
-          }, 1000);
-        }
-      }
-
       const res = await wordOptAPI.applySuggestion(sessionId, sentence.id, targetText, suggestionId, session.revision);
+      justAppliedIdRef.current = sentence.id;
+      setChoice(null);
       setSession(res.data);
       toast.success(sentence.is_applied ? '已成功切换采纳方案！' : '已确认接受采纳修改！');
 
       // 自动跳转至下一处
       if (autoAdvance && currentModIndex < allModSentences.length - 1) {
         setTimeout(() => {
-          handleNext();
+          if (selectedSentenceIdRef.current === sentence.id) handleNext();
         }, 320);
       }
     } catch (err) {
@@ -651,34 +674,24 @@ const WordSessionDetailPageContent = () => {
     } finally {
       setIsApplying(false);
     }
-  }, [selectedSentenceData, isCustomMode, customText, selectedSuggestionIndex, sessionId, autoAdvance, currentModIndex, allModSentences.length, handleNext]);
+  }, [sentence, session, isApplying, isGenerating, isCustomMode, customText, selectedSuggestion, alreadyApplied, sessionId, autoAdvance, currentModIndex, allModSentences.length, handleNext]);
 
   // 9. 还原为原句文本
   const handleRestore = useCallback(async () => {
-    if (!selectedSentenceData) return;
-    const { sentence } = selectedSentenceData;
-
+    if (!sentence?.is_applied || session.locked || isApplying) return;
     try {
       setIsApplying(true);
       const res = await wordOptAPI.restoreSentence(sessionId, sentence.id, session.revision);
+      setChoice(null);
       setSession(res.data);
       toast.success('已还原为采纳前原文');
-
-      if (docxContainerRef.current) {
-        const mark = docxContainerRef.current.querySelector(`[data-sentence-id="${sentence.id}"]`);
-        if (mark) {
-          mark.textContent = sentence.original_text;
-          mark.className = 'docx-aigc-mark docx-aigc-need-mod docx-aigc-active';
-          mark.title = '待修改标红 (点击查看 3 条 AI 润色建议)';
-        }
-      }
     } catch (err) {
       console.error('还原失败:', err);
       toast.error('还原失败');
     } finally {
       setIsApplying(false);
     }
-  }, [selectedSentenceData, sessionId]);
+  }, [sentence, session, sessionId, isApplying]);
 
   // 10. 一键采纳全部首选方案（精准反馈采纳数与跳过数）
   const handleBatchApplyAll = async () => {
@@ -686,6 +699,7 @@ const WordSessionDetailPageContent = () => {
       setIsApplying(true);
       const res = await wordOptAPI.batchApplyAll(sessionId, session.revision);
       const { session: newSession, applied_count, skipped_count } = res.data || {};
+      setChoice(null);
       setSession(newSession || res.data);
       if (skipped_count > 0) {
         toast.success(`已为 ${applied_count} 处推荐方案完成采纳（${skipped_count} 处建议生成中跳过）`);
@@ -724,22 +738,11 @@ const WordSessionDetailPageContent = () => {
       } else if (e.key === 'k' || e.key === 'K') {
         e.preventDefault();
         handlePrev();
-      } else if (e.key === '1') {
+      } else if (['1', '2', '3'].includes(e.key)) {
         e.preventDefault();
-        setSelectedSuggestionIndex(0);
-        setIsCustomMode(false);
-      } else if (e.key === '2') {
-        e.preventDefault();
-        if (selectedSentenceData?.sentence?.suggestions?.[1]) {
-          setSelectedSuggestionIndex(1);
-          setIsCustomMode(false);
-        }
-      } else if (e.key === '3') {
-        e.preventDefault();
-        if (selectedSentenceData?.sentence?.suggestions?.[2]) {
-          setSelectedSuggestionIndex(2);
-          setIsCustomMode(false);
-        }
+        selectSuggestion(Number(e.key) - 1);
+      } else if (e.key === 'Escape') {
+        setChoice(null);
       } else if (e.key === 'Enter') {
         e.preventDefault();
         handleApply();
@@ -753,7 +756,7 @@ const WordSessionDetailPageContent = () => {
         }
       } else if (e.key === 'c' || e.key === 'C') {
         e.preventDefault();
-        setIsCustomMode(prev => !prev);
+        toggleCustomMode();
       } else if (e.key === '?' || (e.shiftKey && e.key === '/')) {
         e.preventDefault();
         setShowShortcutsModal(prev => !prev);
@@ -770,6 +773,8 @@ const WordSessionDetailPageContent = () => {
     handleApply,
     handleRestore,
     handleGenerateSuggestions,
+    selectSuggestion,
+    toggleCustomMode,
     selectedSentenceData
   ]);
 
@@ -857,13 +862,7 @@ const WordSessionDetailPageContent = () => {
   const isLocked = Boolean(session.locked);
   const progressPercent = needModCount > 0 ? Math.round((modifiedCount / needModCount) * 100) : 100;
 
-  // 判断当前选中的建议方案是否已经被采纳
-  const isSelectedSuggestionAlreadyApplied = selectedSentenceData?.sentence?.is_applied && (
-    !isCustomMode &&
-    selectedSentenceData.sentence.suggestions?.[selectedSuggestionIndex] &&
-    (selectedSentenceData.sentence.selected_suggestion_id === selectedSentenceData.sentence.suggestions[selectedSuggestionIndex].id ||
-     selectedSentenceData.sentence.current_text === selectedSentenceData.sentence.suggestions[selectedSuggestionIndex].text)
-  );
+  const needsChoice = !isCustomMode && !selectedSuggestion;
 
   return (
     <div className="h-screen w-screen bg-[#f3f4f6] flex flex-col overflow-hidden">
@@ -1227,9 +1226,7 @@ const WordSessionDetailPageContent = () => {
                     <div className="flex items-center gap-1.5">
                       <Sparkle className="w-3.5 h-3.5 text-ios-blue" />
                       <span className="text-[13px] font-bold text-gray-800 tracking-wide">
-                        {selectedSentenceData.sentence.is_applied
-                          ? '切换修改方案 (点击重新采纳)'
-                          : '选择修改方案 (三选一)'}
+                        点击方案预览
                       </span>
                     </div>
 
@@ -1268,11 +1265,8 @@ const WordSessionDetailPageContent = () => {
                   ) : selectedSentenceData.sentence.suggestions && selectedSentenceData.sentence.suggestions.length > 0 ? (
                     <div className="space-y-3">
                       {selectedSentenceData.sentence.suggestions.map((cand, idx) => {
-                        const isChosen = !isCustomMode && selectedSuggestionIndex === idx;
-                        const isThisCandApplied = selectedSentenceData.sentence.is_applied && (
-                          selectedSentenceData.sentence.selected_suggestion_id === cand.id ||
-                          selectedSentenceData.sentence.current_text === cand.text
-                        );
+                        const isChosen = Boolean(selectedSuggestion && choice.index === idx);
+                        const isThisCandApplied = sentence.is_applied && savedText === cand.text;
 
                         const origLen = selectedSentenceData.sentence.original_text.length;
                         const candLen = cand.text.length;
@@ -1282,14 +1276,9 @@ const WordSessionDetailPageContent = () => {
                           <div
                             key={cand.id || idx}
                             data-testid={`suggestion-card-${idx}`}
-                            onClick={() => {
-                              setSelectedSuggestionIndex(idx);
-                              setIsCustomMode(false);
-                            }}
+                            onClick={() => selectSuggestion(idx)}
                             className={`p-3.5 rounded-xl border transition-all cursor-pointer relative ${
-                              isThisCandApplied
-                                ? 'bg-emerald-50/50 border-emerald-500 ring-2 ring-emerald-300/60 shadow-xs'
-                                : isChosen
+                              isChosen
                                 ? 'bg-blue-50/80 border-ios-blue ring-2 ring-ios-blue/30 shadow-xs'
                                 : 'bg-white border-gray-200 hover:border-gray-300 hover:bg-gray-50/50'
                             }`}
@@ -1297,9 +1286,7 @@ const WordSessionDetailPageContent = () => {
                             <div className="flex items-center justify-between mb-2">
                               <div className="flex items-center gap-1.5">
                                 <span className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
-                                  isThisCandApplied
-                                    ? 'bg-emerald-600 text-white'
-                                    : isChosen
+                                  isChosen
                                     ? 'bg-ios-blue text-white'
                                     : 'bg-gray-100 text-gray-600'
                                 }`}>
@@ -1369,15 +1356,7 @@ const WordSessionDetailPageContent = () => {
                     <span className="text-[12px] text-gray-500">需要手动微调？(快捷键 C)</span>
                     <button
                       type="button"
-                      onClick={() => {
-                        if (!isCustomMode) {
-                          const currentCand = selectedSentenceData.sentence.suggestions?.[selectedSuggestionIndex];
-                          setCustomText(currentCand?.text || selectedSentenceData.sentence.current_text || selectedSentenceData.sentence.original_text);
-                          setIsCustomMode(true);
-                        } else {
-                          setIsCustomMode(false);
-                        }
-                      }}
+                      onClick={toggleCustomMode}
                       className="text-[12px] text-ios-blue hover:underline"
                     >
                       {isCustomMode ? '取消自定义' : '开启自定义编辑'}
@@ -1402,7 +1381,7 @@ const WordSessionDetailPageContent = () => {
                   sessionId={sessionId}
                   sentenceId={selectedSentenceData.sentence.id}
                   revision={session.revision}
-                  onChanged={(updated) => setSession(updated)}
+                  onChanged={(updated) => { setChoice(null); setSession(updated); }}
                 />
               </>
             )}
@@ -1411,6 +1390,22 @@ const WordSessionDetailPageContent = () => {
           {/* 面板底部确认与操作栏 */}
           {selectedSentenceData && (
             <div className="p-4 border-t border-gray-100 flex-shrink-0 bg-white space-y-2.5">
+              {previewText && (
+                <div role="status" className="flex items-center justify-between rounded-lg bg-blue-50 px-3 py-2 text-[12px] text-blue-700">
+                  <span>正在预览方案 {choice.index + 1} · 未保存</span>
+                  <button
+                    type="button"
+                    onClick={() => setChoice(null)}
+                    onKeyDown={(event) => {
+                      // 焦点在退出按钮时，让 Enter 触发退出，避免全局快捷键误采纳。
+                      if (event.key === 'Enter') event.stopPropagation();
+                    }}
+                    className="font-medium hover:underline"
+                  >
+                    退出预览 (Esc)
+                  </button>
+                </div>
+              )}
               {/* 采纳后自动下一处开关 */}
               <div className="flex items-center justify-between px-1">
                 <label className="flex items-center gap-1.5 text-[12px] text-gray-600 cursor-pointer select-none">
@@ -1429,9 +1424,11 @@ const WordSessionDetailPageContent = () => {
               <button
                 data-testid="apply-suggestion-btn"
                 onClick={handleApply}
-                disabled={isLocked || isApplying || isGenerating || isSelectedSuggestionAlreadyApplied}
+                disabled={isLocked || isApplying || isGenerating || needsChoice || alreadyApplied}
                 className={`w-full flex items-center justify-center gap-2 font-semibold py-2.5 rounded-xl shadow-xs transition-all text-[15px] ${
-                  isSelectedSuggestionAlreadyApplied
+                  needsChoice
+                    ? 'bg-gray-100 text-gray-500'
+                    : alreadyApplied
                     ? 'bg-emerald-50 text-emerald-600 border border-emerald-200 cursor-default'
                     : selectedSentenceData.sentence.is_applied
                     ? 'bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] text-white'
@@ -1443,7 +1440,7 @@ const WordSessionDetailPageContent = () => {
                     <Loader2 className="w-4 h-4 animate-spin" />
                     <span>正在应用修改...</span>
                   </>
-                ) : isSelectedSuggestionAlreadyApplied ? (
+                ) : alreadyApplied ? (
                   <>
                     <CheckCircle className="w-4 h-4 text-emerald-600" />
                     <span>当前方案已在文档中生效</span>
@@ -1453,6 +1450,8 @@ const WordSessionDetailPageContent = () => {
                     <Lock className="w-4 h-4" />
                     <span>已定稿锁定，正文不可修改</span>
                   </>
+                ) : needsChoice ? (
+                  <span>请先选择方案或自定义编辑</span>
                 ) : selectedSentenceData.sentence.is_applied ? (
                   <>
                     <RotateCcw className="w-4 h-4 stroke-[2.5]" />
@@ -1529,7 +1528,7 @@ const WordSessionDetailPageContent = () => {
                 <span className="px-2 py-0.5 bg-gray-100 text-gray-800 rounded font-mono font-bold">C</span>
               </div>
               <div className="flex items-center justify-between py-1 border-b border-gray-50">
-                <span className="text-gray-600">关闭当前弹窗</span>
+                <span className="text-gray-600">退出预览 / 关闭当前弹窗</span>
                 <span className="px-2 py-0.5 bg-gray-100 text-gray-800 rounded font-mono font-bold">Esc</span>
               </div>
               <div className="flex items-center justify-between py-1">
