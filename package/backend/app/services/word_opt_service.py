@@ -15,6 +15,7 @@ from app.config import settings
 from app.services.ai_service import AIService, remove_thinking_tags
 from app.services.word_locks import InvalidIdentifier, valid_session_id
 from app.services.word_identity import session_owned_by_identity
+from app.services import word_revision_service as revision
 
 
 DATA_DIR = os.path.join(
@@ -236,10 +237,11 @@ def split_paragraph_into_spans(
     span_counter = 0
     matched_any = False
 
-    # 1. 优先使用 AIGC 高危模式与模板套话匹配
+    # 整段模式只复用切句与原始位置，标记由实际发生的改写决定。
+    patterns = () if mode == revision.MODE else AIGC_PATTERNS
     for sentence in raw_sentences:
         matched_reason = None
-        for pattern, reason in AIGC_PATTERNS:
+        for pattern, reason in patterns:
             if pattern.search(sentence):
                 matched_reason = reason
                 break
@@ -271,7 +273,7 @@ def split_paragraph_into_spans(
 
     # 2. 如果是正文主体段落 (非标题/非章节名/非空段，字数>=25)
     #    且本段落尚无任何句子被标红，在段落中选取最适合润色/增强的核心句
-    if is_body and len(clean_p) >= 25 and not matched_any:
+    if mode != revision.MODE and is_body and len(clean_p) >= 25 and not matched_any:
         candidate_indices = [
             idx for idx, s in enumerate(spans)
             if len(s["original_text"].strip()) >= 15
@@ -307,6 +309,9 @@ def parse_docx_to_session(
     user_email: Optional[str] = None,
     owner_key: Optional[str] = None,
     persist: bool = True,
+    protected_terms: Optional[List[str]] = None,
+    ai_review: bool = False,
+    ai_rewrite: bool = False,
 ) -> Dict[str, Any]:
     """读取 docx 并构建文档的结构化 AST / Session 数据"""
     session_id = str(uuid.uuid4())
@@ -357,6 +362,14 @@ def parse_docx_to_session(
             "original_text": p_text,
             "sentences": spans
         })
+        if processing_mode == revision.MODE and (
+            "".join(run.text for run in p.runs) != p_text or p._p.xpath(
+                ".//w:fldSimple|.//w:hyperlink|.//w:ins|.//w:del|.//m:oMath|"
+                ".//w:r/*[not(self::w:rPr or self::w:t or self::w:tab or "
+                "self::w:br[not(@w:type) or @w:type='textWrapping'])]")
+        ):
+            # Run.text writes replace non-text XML children. Never rewrite a complex run automatically.
+            paragraphs[-1]["complex_content"] = True
 
     session_data = {
         "session_id": session_id,
@@ -391,6 +404,9 @@ def parse_docx_to_session(
         "paragraphs": paragraphs
     }
 
+    if processing_mode == revision.MODE:
+        session_data.update(protected_terms=protected_terms or [], ai_review=ai_review, ai_rewrite=ai_rewrite)
+        revision.prepare(session_data)
     if persist:
         save_session(session_data)
     return session_data
@@ -644,6 +660,8 @@ async def regenerate_sentence(session_id: str, sentence_id: str, *, force: bool 
         session = get_session(session_id)
         if session is None:
             return None
+        if session.get("processing_mode") == revision.MODE:
+            raise ValueError("知网降重直接生成改稿，请查看修改对比或手动编辑")
         sentence = find_sentence(session, sentence_id)
         if sentence is None:
             raise LookupError("未找到句子")
@@ -729,7 +747,18 @@ async def process_word_session_full(session_id: str):
     session = get_session(session_id)
     if not session:
         return
-    if session.get("pending_link") or session.get("locked"):
+    if session.get("pending_link"):
+        return
+    if session.get("processing_mode") == revision.MODE:
+        if session.get("status") != "processing":
+            return
+        try:
+            await revision.process(session)
+        except Exception:
+            logging.exception("Word 整段改写失败")
+            revision.fail(session_id)
+        return
+    if session.get("locked"):
         return
     targets = _sentence_targets(session)
     total = max(len(targets), session.get("need_mod_count", 0) or 0)
@@ -934,7 +963,41 @@ def restore_sentence_original(session_id: str, sentence_id: str, expect_revision
         return None
 
 
-def export_modified_docx(session_id: str) -> io.BytesIO:
+def _write_ordered_edits(paragraph, source, edits):
+    """Write non-overlapping source edits in one traversal of the original Word runs.
+
+    Insert replacement text into the run containing its first source character.
+    Later runs lose only the characters covered by that replacement. Edits made
+    on top of a previous edit still need the existing chronological replay.
+    """
+    if any(start + len(old) > following[0] for (start, old, _), following in zip(edits, edits[1:])):
+        return False
+    cursor = position = run_start = 0
+    for run in paragraph.runs:
+        value = run.text
+        run_end = run_start + len(value)
+        if source[run_start:run_end] != value:
+            raise ValueError("段落包含无法安全定位的内容，请检查原文后重试")
+        pieces = []
+        while cursor < len(edits) and edits[cursor][0] < run_end:
+            start, old, new = edits[cursor]
+            if not old or start < position or source[start:start + len(old)] != old:
+                raise ValueError("改写位置与原文不符，已停止导出")
+            pieces.extend((source[position:start], new))
+            position = start + len(old)
+            cursor += 1
+        pieces.append(source[position:run_end])
+        result = "".join(pieces)
+        if result != value:
+            run.text = result
+        position = max(position, run_end)
+        run_start = run_end
+    if cursor != len(edits) or run_start != len(source):
+        raise ValueError("段落包含无法安全定位的内容，请检查原文后重试")
+    return True
+
+
+def export_modified_docx(session_id: str, *, include_review: bool = False) -> io.BytesIO:
     """根据会话中已确认的修改，应用到原始 docx 模板并生成最终导出的二进制流"""
     session = get_session(session_id)
     if not session:
@@ -971,10 +1034,21 @@ def export_modified_docx(session_id: str) -> io.BytesIO:
         if not edits:
             continue
         p = paragraphs[p_data["index"]]
-        if p.text != "".join(s["original_text"] for s in p_data["sentences"]):
+        source = "".join(s["original_text"] for s in p_data["sentences"])
+        if p.text != source:
             raise ValueError("原始文档与会话内容不一致，已停止导出")
+        if session.get("processing_mode") == revision.MODE and _write_ordered_edits(p, source, edits):
+            continue
         for edit in reversed(edits):
             replace_text_in_paragraph(p, *edit)
+
+    if include_review:
+        from app.services.word_review_comments import add_review_comments
+        if (session.get("processing_mode") != revision.MODE or session["status"] != "completed"
+                or not (session.get("ai_review") or session.get("ai_rewrite"))):
+            raise ValueError("此版本没有已完成的 AI 复核或上下文改写")
+        author = "AI 上下文改写" if session.get("ai_rewrite") else "AI 通读复核"
+        add_review_comments(doc, session["paragraphs"], author=author)
 
     output_stream = io.BytesIO()
     doc.save(output_stream)
@@ -993,6 +1067,8 @@ def batch_apply_all_suggestions(session_id: str, expect_revision: Optional[int] 
     batch_id = uuid.uuid4().hex[:12]
 
     def mutate(session: Dict[str, Any]) -> None:
+        if session.get("processing_mode") == revision.MODE:
+            raise ValueError("知网降重的改稿已自动写入，无需批量采纳")
         for p in session.get("paragraphs", []):
             for s in p.get("sentences", []):
                 if s.get("needs_mod") and not s.get("is_applied"):

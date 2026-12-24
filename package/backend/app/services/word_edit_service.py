@@ -81,7 +81,17 @@ def read_history(session_id: str, sentence_id: Optional[str] = None) -> List[Dic
                     continue
                 entries.append(entry)
     except OSError:
-        return []
+        pass
+    # Automatic changes are persisted in the same atomic write as the draft. A
+    # retry after a failed save must never show a change that wasn't committed.
+    from app.services.word_opt_service import get_session, session_summary
+    if (session_summary(session_id) or {}).get("rewrite_summary", {}).get("changed"):
+        session = get_session(session_id) or {}
+        for paragraph in session.get("paragraphs", []):
+            for sentence in paragraph["sentences"]:
+                if sentence.get("rewrite") and (not sentence_id or sentence["id"] == sentence_id):
+                    entries.append({k: v for k, v in sentence["rewrite"].items() if k != "edits"})
+        entries.sort(key=lambda entry: entry.get("at", ""))
     return entries
 
 
@@ -114,10 +124,12 @@ def edit_session(session_id: str, mutator: Callable[[Dict], None], *,
         return session
 
 
-def find_sentence(session: Dict, sentence_id: str):
+def find_sentence(session: Dict, sentence_id: str, *, editing: bool = False):
     for paragraph in session["paragraphs"]:
         for sentence in paragraph["sentences"]:
             if sentence["id"] == sentence_id:
+                if editing and paragraph.get("complex_content"):
+                    raise ValueError("该段落包含图片、域或公式等复杂格式，请在 Word 中编辑后再导入")
                 return sentence
     return None
 
@@ -133,19 +145,30 @@ def set_sentence_text(session_id: str, sentence_id: str, new_text: str, method: 
                       suggestion_id: Optional[int] = None, *, to_original: bool = False,
                       expect_revision: Optional[int] = None, extra: Optional[Dict] = None) -> Optional[Dict]:
     """统一的句子文本修改：记录前后、方式与时间。"""
-    from app.services.word_opt_service import get_session
-
     def mutate(session: Dict) -> None:
-        sentence = find_sentence(session, sentence_id)
+        sentence = find_sentence(session, sentence_id, editing=True)
         if sentence is None:
             raise LookupError("未找到句子")
         before = sentence.get("current_text", sentence["original_text"])
+        auto = "rewrite_summary" in session
+        if auto:
+            if suggestion_id is not None:
+                raise ValueError("知网降重没有编号方案，请直接编辑文字")
+            if not to_original and not (new_text or "").strip():
+                raise ValueError("修改后的文字不能为空")
         sentence.pop("fragment_edits", None)
-        if not to_original:
+        if not to_original and not (auto and new_text == sentence["original_text"]):
             mark_manual_target(session, sentence)
             sentence["current_text"] = new_text
             sentence["is_applied"] = True
             sentence["selected_suggestion_id"] = suggestion_id
+            change = sentence.get("rewrite")
+            if change and change["before"] == sentence["original_text"] and change["after"] == new_text:
+                # Re-adopting the automatic result should also restore its run-preserving export.
+                sentence["fragment_edits"] = [
+                    {"start": edit["start"], "text": edit["before"], "replacement": edit["after"]}
+                    for edit in reversed(change["edits"])
+                ]
         else:
             if sentence.pop("manual_target", False):
                 sentence["needs_mod"] = False

@@ -217,11 +217,13 @@ def compare_sessions(old_session: Dict, new_session: Dict, *, import_preview=Fal
         aligned, limited_blocks = align_with_limits(old_sentences, new_sentences)
     rows = []
     counts = {"same": 0, "modified": 0, "added": 0, "removed": 0}
+    complex_ids = {s["id"] for p in new_session.get("paragraphs", []) if p.get("complex_content")
+                   for s in p["sentences"]} if import_preview else set()
     for item in aligned:
         old = old_sentences[item["old_index"]] if item["old_index"] is not None else None
         new = new_sentences[item["new_index"]] if item["new_index"] is not None else None
         preserve = bool(import_preview and old and new and new["text"] == old["original_text"]
-                        and old["text"] != new["text"])
+                        and old["text"] != new["text"] and new["sentence_id"] not in complex_ids)
         if old and new:
             item = dict(item, type="same" if old["text"] == new["text"] else "modified")
         counts[item["type"]] += 1

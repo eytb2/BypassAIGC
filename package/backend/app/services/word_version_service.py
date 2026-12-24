@@ -10,6 +10,7 @@ from typing import Dict, List, Optional
 
 from app.services.word_edit_service import edit_session
 from app.services.word_locks import session_lock
+from app.services import word_revision_service as revision
 
 SCORE_FIELDS = ("check_rate", "aigc_rate")
 SCORE_MIN, SCORE_MAX = 0.0, 100.0
@@ -33,6 +34,8 @@ def set_locked(session_id: str, locked: bool, expect_revision: Optional[int] = N
     """定稿锁定 / 解锁。锁定后正文不可修改，仍可录入查重率、AIGC 率与备注。"""
 
     def mutate(session: Dict) -> None:
+        if locked and session.get("processing_mode") == revision.MODE and session.get("status") == "processing":
+            raise ValueError("正在生成改稿，请完成后再定稿")
         session["locked"] = bool(locked)
         session["locked_at"] = datetime.utcnow().isoformat() if locked else None
 
@@ -182,6 +185,16 @@ def fork_session(session_id: str, user_id: int, *, scope: str = "full",
         draft["skipped_count"] = sum(1 for p in draft["paragraphs"] for s in p["sentences"]
                                     if s.get("needs_mod") and not s.get("regenerate"))
         draft["modified_count"] = sum(1 for p in draft["paragraphs"] for s in p["sentences"] if s.get("is_applied"))
+        if draft.get("processing_mode") == revision.MODE:
+            # Opt-in to a model applies to one upload only. Subsequent drafts are local.
+            draft.pop("model_assist", None)
+            draft["ai_review"] = False
+            draft["ai_rewrite"] = False
+            selected = None if scope == "full" else marked if scope == "review" else chosen
+            count = revision.prepare(draft, selected)
+            draft.update(status="processing" if count else "completed", progress=10.0 if count else 100.0,
+                         generation_started=bool(count), completed_at=None if count else draft["created_at"],
+                         skipped_count=0)
         draft.pop("check_rate", None)
         draft.pop("aigc_rate", None)
         draft["note"] = ""

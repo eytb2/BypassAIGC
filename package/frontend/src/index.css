@@ -238,6 +238,21 @@ code {
   font-weight: 500 !important;
 }
 
+.docx-aigc-mark.docx-aigc-restored {
+  color: #475569 !important;
+  background-color: #f1f5f9 !important;
+  border-bottom: 1px dashed #94a3b8 !important;
+}
+
+.docx-aigc-mark.docx-aigc-review {
+  color: #92400e !important;
+  background-color: #fef3c7 !important;
+}
+
+.docx-aigc-mark.docx-aigc-reviewed {
+  border-bottom: 2px dotted #d97706 !important;
+}
+
 .docx-aigc-mark.docx-aigc-applied:hover {
   background-color: rgba(167, 243, 208, 0.95) !important;
   box-shadow: 0 0 8px rgba(16, 185, 129, 0.3) !important;

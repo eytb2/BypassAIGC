@@ -54,14 +54,15 @@ function typeName(type) {
  * - onConfirm({ documentId, parentSessionId, openExisting, sessionId }): 用户做出选择
  * - onCancel(): 用户取消本次上传
  */
-export default function UploadConfirmDialog({ sessionId, precheck, filename, documents = [], busy, onConfirm, onCancel }) {
+export default function UploadConfirmDialog({ sessionId, precheck, filename, documents = [], busy, onConfirm, onCancel, rewrite, aiReview, aiRewrite }) {
   const candidates = precheck?.candidates || [];
   const level = candidates.length ? precheck?.suggestion : 'independent';
   const text = LEVEL_TEXT[level];
 
   // 默认值：高度相似时预选最相似的一项；否则不预选（不是「独立」），由用户明确选择。
   const [choice, setChoice] = useState(() => (
-    level === 'exact' || level === 'strong' ? (candidates[0]?.document_id || candidates[0]?.session_id || null) : null
+    level === 'exact' || level === 'strong' ? (candidates[0]?.document_id || candidates[0]?.session_id || null)
+      : rewrite && !candidates.length ? INDEPENDENT : null
   ));
   // 「直接打开已有版本」只针对某一个完全相同的版本：记录的是那个版本自己的会话 id。
   const [openExistingId, setOpenExistingId] = useState(null);
@@ -162,6 +163,16 @@ export default function UploadConfirmDialog({ sessionId, precheck, filename, doc
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
+          {rewrite && <p className="rounded-lg bg-blue-50 px-3 py-2 text-[13px] leading-relaxed text-blue-900">
+            {openExistingId ? '仅打开已有版本，不会执行本次知网降重。'
+              : '知网降重将根据本次上传的文件生成一份改稿，可查看修改对比。已有版本保持原样。'}
+            {!openExistingId && aiReview && <span className="mt-1.5 block font-medium">
+              已开启 AI 通读复核。确认后，符合条件的原文、本地改稿和替换清单将发送给配置的主润色模型，可能产生费用。AI 只能撤销已有替换或添加批注。
+            </span>}
+            {!openExistingId && aiRewrite && <span className="mt-1.5 block font-medium">
+              已开启 AI 上下文改写。确认后，符合条件的原文、大纲、本地改稿和相关上下文将分批发送给配置的主润色模型，可能产生费用。校验通过的改写会直接写入新版本，请核对语义和数据。改写后检测分数也可能升高。
+            </span>}
+          </p>}
           <div className={`rounded-xl border p-4 text-[13px] leading-relaxed ${
             level === 'exact' ? 'border-red-200 bg-red-50 text-red-900'
               : level === 'strong' ? 'border-amber-200 bg-amber-50 text-amber-900'
@@ -345,7 +356,9 @@ export default function UploadConfirmDialog({ sessionId, precheck, filename, doc
               openExistingId ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-ios-blue hover:bg-blue-600'}`}>
             {busy ? <Loader2 className="h-4 w-4 animate-spin" />
               : openExistingId ? <FileText className="h-4 w-4" /> : choice ? <Link2 className="h-4 w-4" /> : <Upload className="h-4 w-4" />}
-            {openExistingId ? '打开已有版本' : (isIndependent ? '保存为独立文档' : (choice ? '关联到所选文档' : '请选择'))}
+            {openExistingId ? '打开已有版本' : rewrite && choice
+              ? (isIndependent ? '保存并改写' : '关联并改写')
+              : (isIndependent ? '保存为独立文档' : (choice ? '关联到所选文档' : '请选择'))}
           </button>
         </div>
       </div>

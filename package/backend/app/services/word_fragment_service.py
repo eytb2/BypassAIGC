@@ -1,5 +1,6 @@
 """对已定位的选区生成建议或应用局部替换。偏移单位为 Unicode 码点。"""
 from app.services import word_opt_service as word
+from app.services.word_revision_service import MODE as CNKI_REWRITE
 from app.services.word_edit_service import (
     LockedDocumentError, StaleRevisionError, edit_session, find_sentence, mark_manual_target, record_history,
 )
@@ -8,7 +9,7 @@ from app.services.word_edit_service import (
 def locate(session, sentence_id, start, text, revision):
     if session.get("locked"):
         raise LockedDocumentError("版本已定稿，请先复制为新草稿")
-    sentence = find_sentence(session, sentence_id)
+    sentence = find_sentence(session, sentence_id, editing=True)
     if not sentence:
         raise LookupError("未找到句子")
     source = sentence["current_text"]
@@ -20,6 +21,8 @@ def locate(session, sentence_id, start, text, revision):
 
 
 async def suggest(session, sentence_id, start, text, revision):
+    if session.get("processing_mode") == CNKI_REWRITE:
+        raise ValueError("知网降重支持手动修改和待复查标记")
     sentence = locate(session, sentence_id, start, text, revision)
     paragraph = next(p for p in session["paragraphs"] if sentence in p["sentences"])
     context = "".join(s["current_text"] for s in paragraph["sentences"])
@@ -44,11 +47,15 @@ def apply_fragment(session_id, sentence_id, start, text, revision, replacement, 
         raise ValueError("请输入不同的替换文字")
 
     def mutate(session):
+        direct = session.get("processing_mode") == CNKI_REWRITE
+        if direct and suggestion_id is not None:
+            raise ValueError("知网降重没有编号方案，请直接编辑文字")
         sentence = locate(session, sentence_id, start, text, revision)
         before = sentence["current_text"]
         after = before[:start] + replacement + before[start + len(text):]
         mark_manual_target(session, sentence)
-        sentence.update(current_text=after, is_applied=True, selected_suggestion_id=None)
+        sentence.update(current_text=after, is_applied=not direct or after != sentence["original_text"],
+                        selected_suggestion_id=None)
         # 每次偏移都基于上一步的正文；导出时按顺序重放，保留选区外的 run 格式。
         if before == sentence["original_text"]:
             sentence["fragment_edits"] = []

@@ -4,6 +4,7 @@ import { Check, ChevronDown, ChevronUp, Clock, History, Loader2, RotateCcw } fro
 import { wordDocsAPI } from '../../api';
 
 const METHOD_LABELS = {
+  cnki_rewrite: '知网降重 · 自动改写',
   adopt: '采纳建议',
   manual: '手动修改',
   restore: '恢复原文',
@@ -111,7 +112,8 @@ export default function SentenceHistoryPanel({ sessionId, sentenceId, revision, 
                   <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-gray-500">
                     <span className="flex items-center gap-1">
                       <span className="rounded bg-blue-50 px-1.5 py-0.5 font-medium text-ios-blue">
-                        {METHOD_LABELS[entry.method] || entry.method}
+                        {entry.method === 'cnki_rewrite' && entry.origin === 'ai'
+                          ? '知网降重 · AI 上下文改写' : METHOD_LABELS[entry.method] || entry.method}
                       </span>
                       {entry.version_number && (
                         <span className="rounded bg-gray-200/70 px-1.5 py-0.5">第 {entry.version_number} 版</span>

@@ -4,6 +4,7 @@ import { AlertTriangle, Check, Copy, FileUp, Loader2, Lock, Pencil, Tag, X } fro
 import { useNavigate } from 'react-router-dom';
 import { wordDocsAPI } from '../../api';
 import ImportDocumentDialog from './ImportDocumentDialog';
+import { CNKI_REWRITE, rewriteScope } from './cnkiRewrite.mjs';
 
 const MARK_STATES = [
   { value: 'pending', label: '待复查', className: 'bg-amber-100 text-amber-800' },
@@ -61,6 +62,7 @@ export default function VersionToolbar({
   }, [session.session_id]);
 
   const revision = session.revision || 0;
+  const isRewrite = session.processing_mode === CNKI_REWRITE;
   const marks = useMemo(
     () => new Map((session.review_marks || []).map((mark) => [mark.sentence_id, mark.state])),
     [session.review_marks],
@@ -133,7 +135,7 @@ export default function VersionToolbar({
       // 选段：先进入选段模式，由用户在正文中勾选句子。
       onToggleSelecting?.();
       setForkOpen(false);
-      toast('请在左侧文档中勾选需要重新生成的句子', { icon: '✏️' });
+      toast(isRewrite ? '请选择需要改写的句子' : '请在左侧文档中勾选需要重新生成的句子', { icon: '✏️' });
       return;
     }
     let draft = null;
@@ -144,7 +146,7 @@ export default function VersionToolbar({
       draft = data;
       // 不把新草稿合并进当前版本的状态：它是另一个版本，由 onForked 打开。
       return null;
-    }, () => (draft?.total_to_process > 0
+    }, () => isRewrite ? '已复制为新草稿' : (draft?.total_to_process > 0
       ? `已复制为新草稿，正在为 ${draft.total_to_process} 句重新生成建议`
       : '已复制为新草稿（没有需要重新生成的句子）'));
     if (ok) {
@@ -210,7 +212,7 @@ export default function VersionToolbar({
             <button type="button" onClick={() => { setForkOpen(true); setScope('selection'); }}
               disabled={selectedIds.length === 0}
               className="rounded-lg bg-ios-blue px-2.5 py-1 font-semibold text-white hover:bg-blue-600 disabled:opacity-50">
-              复制并重新生成所选句子
+              {isRewrite ? '复制并改写所选句子' : '复制并重新生成所选句子'}
             </button>
             <button type="button" onClick={() => onToggleSelecting?.(false)}
               className="rounded-lg px-2 py-1 text-gray-500 hover:bg-gray-200">取消选择</button>
@@ -227,7 +229,8 @@ export default function VersionToolbar({
       {selecting && sentenceListOpen && (
         <div className="max-h-64 overflow-y-auto border-b border-gray-100 bg-white px-3 py-2">
           <p className="mb-1.5 text-[12px] text-gray-500">
-            勾选需要重新生成建议的句子（包括没有标色的句子）。未勾选的句子会原样保留。
+            {isRewrite ? '可以勾选没有标色的句子，未勾选的句子原样保留。'
+              : '勾选需要重新生成建议的句子（包括没有标色的句子）。未勾选的句子会原样保留。'}
           </p>
           <ul className="space-y-0.5">
             {allSentences.map((sentence) => {
@@ -277,7 +280,8 @@ export default function VersionToolbar({
 
       {marksOpen && (
         <div className="border-b border-gray-100 bg-white px-3 py-2">
-          <p className="mb-1.5 text-[12px] text-gray-500">为句子添加复查标记，方便之后集中复查或按标记重新生成建议。</p>
+          <p className="mb-1.5 text-[12px] text-gray-500">{isRewrite ? '添加标记后，可在复制新草稿时只改写待复查的句子。'
+            : '为句子添加复查标记，方便之后集中复查或按标记重新生成建议。'}</p>
           {markedCount === 0 ? (
             <p className="text-[12px] text-gray-400">还没有复查标记。选中一个句子后，在下方为它设置标记。</p>
           ) : (
@@ -387,7 +391,8 @@ export default function VersionToolbar({
               </button>
             </div>
             <p className="mb-3 text-[12px] leading-relaxed text-gray-500">
-              新草稿会完整保留这个版本当前的全文（包括已采纳和手改的句子）。选择只决定哪些句子需要重新生成建议。
+              {isRewrite ? '以当前全文为基础生成新草稿，选择需要检查的范围。'
+                : '新草稿会完整保留这个版本当前的全文（包括已采纳和手改的句子）。选择只决定哪些句子需要重新生成建议。'}
             </p>
             <div className="space-y-2">
               {SCOPES.map((option) => (
@@ -398,7 +403,7 @@ export default function VersionToolbar({
                     checked={scope === option.value} onChange={() => setScope(option.value)} />
                   <span>
                     <span className="block text-[14px] font-semibold text-gray-900">{option.title}</span>
-                    <span className="block text-[12px] text-gray-500">{option.desc}</span>
+                    <span className="block text-[12px] text-gray-500">{isRewrite ? rewriteScope[option.value] : option.desc}</span>
                   </span>
                 </label>
               ))}
@@ -406,6 +411,7 @@ export default function VersionToolbar({
             <p className="mt-3 flex items-start gap-1.5 rounded-lg bg-blue-50 p-2 text-[12px] text-blue-800">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 flex-none" />
               {(() => {
+                if (isRewrite) return '按本地规则直接改写，不调用模型。原版本保持不变，可在新草稿中查看修改对比。';
                 const count = pendingByScope[scope];
                 if (count === null) return '点击「去正文中选择句子」后，在文档中勾选需要重新生成的句子。只有勾选的句子会调用模型，原版本保持不变。';
                 if (count === 0) {
@@ -425,7 +431,7 @@ export default function VersionToolbar({
               <button type="button" disabled={busy === 'fork'} onClick={fork}
                 className="flex items-center gap-1.5 rounded-xl bg-ios-blue px-5 py-2 text-[13px] font-semibold text-white hover:bg-blue-600 disabled:opacity-60">
                 {busy === 'fork' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                {scope === 'selection' && !selecting ? '去正文中选择句子' : '复制并重新生成'}
+                {scope === 'selection' && !selecting ? '去正文中选择句子' : isRewrite ? '复制并改写' : '复制并重新生成'}
               </button>
             </div>
           </div>

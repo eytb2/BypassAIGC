@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Dict, List, Optional
 
 from app.services import word_compare_service as compare
+from app.services import word_revision_service as revision
 from app.services.word_locks import session_lock
 
 IMPORTS_FILE = "imports.json"
@@ -85,11 +86,16 @@ def import_document(base_session_id: str, user_id: int, upload_session_id: str, 
         path = os.path.join(word.session_path(upload_session_id), "original.docx")
         draft = word.parse_docx_to_session(
             path, filename, processing_mode=base.get("processing_mode", "paper_polish_enhance"),
+            protected_terms=base.get("protected_terms"),
             user_id=user_id, user_email=base.get("user_email"), owner_key=key, persist=False)
         new_id = draft["session_id"]
         try:
             alignment = compare.compare_sessions(base, draft, import_preview=True)
             _carry_over_changes(base, draft, alignment)
+            if draft["processing_mode"] == revision.MODE:
+                # Preserve accepted changes from the source. Only scan new external text locally.
+                selected = {s["id"] for p in draft["paragraphs"] for s in p["sentences"] if not s["is_applied"]}
+                revision.prepare(draft, selected)
             now = datetime.utcnow().isoformat()
             draft.update(imported_from=base_session_id, generation_started=False, pending_link=False)
             if not draft["total_to_process"]:
@@ -135,10 +141,18 @@ def _carry_over_changes(base: Dict, new_session: Dict, alignment: Dict) -> None:
             # 外部新增的句子：外部文档就是它的原件，没有「之前的写法」。
             continue
         current = source.get("current_text", source["original_text"])
-        if external_text in (source["original_text"], current):
+        direct = new_session.get("processing_mode") == revision.MODE
+        if direct and external_text == current:
+            continue
+        # A new document can put a previously editable sentence in a field, drawing
+        # or equation. Apply exactly the carry-over decision shown in the preview.
+        keep = row.get("preserve") if direct else external_text in (source["original_text"], current)
+        if keep:
             target["current_text"] = current
             target["is_applied"] = source.get("is_applied", False) or external_text != current
             target["selected_suggestion_id"] = None
+            if direct and source.get("fragment_edits"):
+                target["fragment_edits"] = source["fragment_edits"]
         else:
             record_history(session_id, target["id"], current, external_text, "import",
                            {"source_session_id": base["session_id"], "source_sentence_id": source["id"]})

@@ -377,7 +377,9 @@ class AIService:
         messages: List[Dict[str, str]],
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
-        reasoning_effort: Optional[str] = None
+        reasoning_effort: Optional[str] = None,
+        *,
+        primary_only: bool = False,
     ) -> str:
         """调用AI完成，自动支持多模型按顺序重试与故障转移 (Fallback)
 
@@ -386,10 +388,12 @@ class AIService:
             temperature: 温度参数（与 reasoning_effort 互斥）
             max_tokens: 最大 token 数
             reasoning_effort: 推理强度（none/low/medium/high/xhigh），与 temperature 互斥
+            primary_only: 只请求主模型，失败直接交给调用方处理，不记录供应商错误正文
         """
         last_exception = None
 
-        for idx, candidate in enumerate(self.candidates):
+        candidates = self.candidates[:1] if primary_only else self.candidates
+        for idx, candidate in enumerate(candidates):
             model_name = candidate["model"]
             raw_name = candidate.get("raw_name", model_name)
             base_url = candidate["base_url"]
@@ -417,7 +421,7 @@ class AIService:
 
             if self._enable_logging:
                 print("\n" + "="*80, flush=True)
-                print(f"[AI REQUEST] (尝试 #{idx+1}/{len(self.candidates)}: {raw_name} -> {model_name})", flush=True)
+                print(f"[AI REQUEST] (尝试 #{idx+1}/{len(candidates)}: {raw_name} -> {model_name})", flush=True)
                 print("[AI REQUEST] Base URL:", base_url, flush=True)
                 print("[AI REQUEST] Model:", model_name, flush=True)
                 if use_reasoning:
@@ -461,10 +465,12 @@ class AIService:
                 return filtered_content
 
             except Exception as e:
+                if primary_only:
+                    raise
                 last_exception = e
                 error_cat = get_error_category(e)
                 print(f"[AI WARNING] 模型 {model_name} ({raw_name}) 调用失败: [{error_cat}] {str(e)}", flush=True)
-                if idx < len(self.candidates) - 1:
+                if idx < len(candidates) - 1:
                     next_cand = self.candidates[idx + 1]
                     print(f"[AI FALLBACK] 自动触发降级，切换到备用模型: {next_cand.get('raw_name', next_cand['model'])}...", flush=True)
                     continue

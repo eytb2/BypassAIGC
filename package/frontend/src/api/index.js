@@ -278,6 +278,9 @@ export const wordOptAPI = {
     if (options.precheck) {
       formData.append('precheck', '1');
     }
+    if (options.protectedTerms?.trim()) formData.append('protected_terms', options.protectedTerms);
+    if (options.aiReview) formData.append('ai_review', '1');
+    if (options.aiRewrite) formData.append('ai_rewrite', '1');
     const effectiveKey = cardKey || localStorage.getItem('cardKey');
     if (effectiveKey) {
       formData.append('card_key_f', effectiveKey);
@@ -313,10 +316,12 @@ export const wordOptAPI = {
       sentence_id: sentenceId,
       expect_revision: expectRevision,
     }),
-  exportDocxUrl: (sessionId) => {
+  exportDocxUrl: (sessionId, includeReview = false) => {
     const cardKey = localStorage.getItem('cardKey');
-    const params = cardKey ? `?card_key=${encodeURIComponent(cardKey)}` : '';
-    return `/api/word-opt/session/${sessionId}/export${params}`;
+    const params = new URLSearchParams();
+    if (cardKey) params.set('card_key', cardKey);
+    if (includeReview) params.set('include_review', 'true');
+    return `/api/word-opt/session/${sessionId}/export?${params}`;
   },
   getDocxBlob: (sessionId) => api.get(`/word-opt/session/${sessionId}/docx`, { responseType: 'arraybuffer' }),
   batchApplyAll: (sessionId, expectRevision = null) =>

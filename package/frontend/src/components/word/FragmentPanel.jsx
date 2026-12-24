@@ -3,7 +3,7 @@ import { ChevronLeft, Loader2, X } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { wordOptAPI } from '../../api';
 
-export function SelectionMenu({ selection, locked, onAction, onClose }) {
+export function SelectionMenu({ selection, locked, onAction, onClose, manualOnly }) {
   useEffect(() => {
     const close = e => { if (!e.target.closest?.('[data-word-menu]')) onClose(); };
     document.addEventListener('pointerdown', close);
@@ -19,8 +19,8 @@ export function SelectionMenu({ selection, locked, onAction, onClose }) {
       style={{ top: selection.y, left: selection.x }}
       onMouseDown={e => e.preventDefault()}
       className="fixed z-50 flex max-w-[96vw] items-center gap-1 rounded-xl border border-gray-200 bg-white p-1.5 text-xs font-medium shadow-lg">
-      <button disabled={locked} onClick={() => onAction('suggest')}
-        className="rounded-lg bg-ios-blue px-2 py-2 text-white disabled:opacity-40">生成降重建议</button>
+      {!manualOnly && <button disabled={locked} onClick={() => onAction('suggest')}
+        className="rounded-lg bg-ios-blue px-2 py-2 text-white disabled:opacity-40">生成降重建议</button>}
       <button onClick={() => onAction('review')} className="rounded-lg px-2 py-2 text-orange-700 hover:bg-orange-50">标记待复查</button>
       <button disabled={locked} onClick={() => onAction('manual')}
         className="rounded-lg px-2 py-2 hover:bg-gray-100 disabled:opacity-40">手动修改</button>
@@ -29,7 +29,7 @@ export function SelectionMenu({ selection, locked, onAction, onClose }) {
   );
 }
 
-export default function FragmentPanel({ sessionId, fragment, onPreview, onClose, onNext, onSaved, onShowDoc, shortcutsDisabled }) {
+export default function FragmentPanel({ sessionId, fragment, onPreview, onClose, onNext, onSaved, onShowDoc, shortcutsDisabled, manualOnly }) {
   const { parts, index, mode, revision } = fragment;
   const part = parts[index];
   const [manual, setManual] = useState(mode === 'manual');
@@ -138,7 +138,7 @@ export default function FragmentPanel({ sessionId, fragment, onPreview, onClose,
               </button>
             ))}
             <div className="flex justify-between text-xs text-ios-blue">
-              <button disabled={saving} onClick={regenerate}>{request ? '换一批' : '生成降重建议'}</button>
+              {!manualOnly && <button disabled={saving} onClick={regenerate}>{request ? '换一批' : '生成降重建议'}</button>}
               {!manual && <button disabled={saving} onClick={() => {
                 setDraft(selected?.text || part.text);
                 choose(null);

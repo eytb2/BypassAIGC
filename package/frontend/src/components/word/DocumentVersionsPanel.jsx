@@ -5,6 +5,7 @@ import {
   History, Link2, Loader2, Lock, Pencil, Trash2, Unlock, X,
 } from 'lucide-react';
 import { wordDocsAPI } from '../../api';
+import { CNKI_REWRITE, rewriteScope } from './cnkiRewrite.mjs';
 
 function formatTime(value) {
   if (!value) return '';
@@ -50,6 +51,7 @@ export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, 
   const [moveTarget, setMoveTarget] = useState('');
 
   const versions = doc.versions || [];
+  const isRewrite = versions.find(item => item.session_id === forkFor)?.processing_mode === CNKI_REWRITE;
   const run = async (id, task, successMessage) => {
     setBusyId(id);
     setError('');
@@ -204,6 +206,7 @@ export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, 
                 <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-5 text-[11px] text-gray-500">
                   <span>上传名：{version.original_filename}</span>
                   <span>{formatTime(version.created_at)}</span>
+                  {version.processing_mode === CNKI_REWRITE && <span className="text-blue-700">知网降重</span>}
                   {parentIndex >= 0 && <span>源自第 {parentIndex + 1} 版</span>}
                   <span>已改 {version.modified_count || 0} 句</span>
                   {version.check_rate !== null && version.check_rate !== undefined && <span>查重 {formatRate(version.check_rate)}</span>}
@@ -354,7 +357,8 @@ export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, 
               </button>
             </div>
             <p className="mb-3 text-[12px] leading-relaxed text-gray-500">
-              新草稿会完整保留这个版本当前的全文（包括已采纳和手改的句子）。下面的选择只决定哪些句子需要重新生成建议。
+              {isRewrite ? '以当前全文为基础生成新草稿，选择需要检查的范围。'
+                : '新草稿会完整保留这个版本当前的全文（包括已采纳和手改的句子）。下面的选择只决定哪些句子需要重新生成建议。'}
             </p>
             <div className="space-y-2">
               {SCOPE_OPTIONS.map((option) => (
@@ -365,14 +369,15 @@ export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, 
                     checked={forkScope === option.value} onChange={() => setForkScope(option.value)} />
                   <span>
                     <span className="block text-[14px] font-semibold text-gray-900">{option.title}</span>
-                    <span className="block text-[12px] text-gray-500">{option.desc}</span>
+                    <span className="block text-[12px] text-gray-500">{isRewrite ? rewriteScope[option.value] : option.desc}</span>
                   </span>
                 </label>
               ))}
             </div>
             <p className="mt-3 flex items-start gap-1.5 rounded-lg bg-blue-50 p-2 text-[12px] text-blue-800">
               <AlertTriangle className="mt-0.5 w-3.5 h-3.5 flex-none" />
-              复制后会在后台为所选句子重新生成建议，这会调用模型。原版本保持不变。
+              {isRewrite ? '按本地规则直接改写，不调用模型。原版本保持不变。'
+                : '复制后会在后台为所选句子重新生成建议，这会调用模型。原版本保持不变。'}
             </p>
             <div className="mt-5 flex justify-end gap-2">
               <button type="button" onClick={() => setForkFor(null)}
@@ -380,7 +385,7 @@ export default function DocumentVersionsPanel({ document: doc, isAdmin, onOpen, 
               <button type="button" disabled={busyId === forkFor} onClick={fork}
                 className="flex items-center gap-1.5 rounded-xl bg-ios-blue px-5 py-2 text-[13px] font-semibold text-white hover:bg-blue-600 disabled:opacity-60">
                 {busyId === forkFor && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                {forkScope === 'selection' ? '去正文中选择句子' : '复制并重新生成'}
+                {forkScope === 'selection' ? '去正文中选择句子' : isRewrite ? '复制并改写' : '复制并重新生成'}
               </button>
             </div>
           </div>

@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import { AlertTriangle, FileUp, Loader2, Minus, Plus, RefreshCw, X } from 'lucide-react';
 import { wordDocsAPI, wordOptAPI } from '../../api';
+import { CNKI_REWRITE } from './cnkiRewrite.mjs';
 
 const STEP = { PICK: 'pick', UPLOADING: 'uploading', PREVIEW: 'preview', SAVING: 'saving' };
 
@@ -199,7 +200,9 @@ export default function ImportDocumentDialog({ session, onClose, onImported }) {
 
         {step === STEP.PREVIEW && (
           <div className="flex items-center justify-between gap-3 border-t border-gray-100 bg-gray-50/80 px-4 py-3">
-            <span className="text-[12px] text-gray-500">确认后才会保存为新版本；之后可为需要优化的句子生成建议。</span>
+            <span className="text-[12px] text-gray-500">{session.processing_mode === CNKI_REWRITE
+              ? '确认后保存为新版本，保留已经改过的句子，按本地规则检查其余内容。'
+              : '确认后才会保存为新版本；之后可为需要优化的句子生成建议。'}</span>
             <div className="flex items-center gap-2">
               <button type="button" onClick={close}
                 className="rounded-xl bg-gray-100 px-4 py-2 text-[13px] font-semibold text-gray-700 hover:bg-gray-200">取消</button>

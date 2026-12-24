@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import shutil
 import tempfile
 from typing import Optional, List, Dict, Any
@@ -14,6 +15,7 @@ from app.models.models import User
 from app.config import settings
 from app.services.ai_service import AIService
 from app.services import word_opt_service, word_fragment_service
+from app.services.word_revision_service import MODE as CNKI_REWRITE
 from app.services.word_identity import owner_key_of, verify_session_owner
 from fastapi.concurrency import run_in_threadpool
 from app.services.word_opt_service import (
@@ -112,6 +114,10 @@ async def upload_docx(
     processing_mode: Optional[str] = Form(None),
     mode_q: Optional[str] = Query(None, alias="processing_mode"),
     precheck: Optional[str] = Form(None),
+    protected_terms: Optional[str] = Form(None),
+    ai_review: bool = Form(False),
+    ai_rewrite: bool = Form(False),
+    old_assist: bool = Form(False, alias="model_assist"),
     background_tasks: BackgroundTasks = None,
     card_key: Optional[str] = Query(None),
     card_key_f: Optional[str] = Form(None),
@@ -135,13 +141,28 @@ async def upload_docx(
         raise HTTPException(status_code=401, detail="无效的卡密")
 
     mode = processing_mode or mode_q or "paper_polish_enhance"
-    valid_modes = ['paper_polish', 'paper_enhance', 'paper_polish_enhance', 'emotion_polish']
+    pending = (precheck or "").strip().lower() in ("1", "true", "yes")
+    if ai_rewrite and (mode != CNKI_REWRITE or not pending or ai_review):
+        raise HTTPException(status_code=400, detail="AI 上下文改写仅支持知网降重预检，请单独选择该方式后确认上传")
+    valid_modes = ['paper_polish', 'paper_enhance', 'paper_polish_enhance', 'emotion_polish', CNKI_REWRITE]
     if mode not in valid_modes:
         mode = "paper_polish_enhance"
+    options = {}
+    if mode == CNKI_REWRITE:
+        raw = protected_terms or ""
+        if len(raw) > 2000:
+            raise HTTPException(status_code=400, detail="保护词总长度不能超过 2000 个字符")
+        terms = list(dict.fromkeys(t.strip() for t in re.split(r"[\n,，、;；]", raw) if t.strip()))
+        if len(terms) > 50 or any(len(t) > 60 for t in terms):
+            raise HTTPException(status_code=400, detail="最多填写 50 个保护词，每个不超过 60 个字符")
+        # Legacy opt-in covered untouched sentences only. It must not authorize
+        # sending all eligible text to a model for document review.
+        if old_assist:
+            raise HTTPException(status_code=400, detail="模型补充已停用，请刷新页面后重新选择是否开启 AI 通读复核")
+        options = dict(protected_terms=terms, ai_review=ai_review, ai_rewrite=ai_rewrite)
 
     if not owner_key_of(user):
         raise HTTPException(status_code=403, detail="账号身份信息不完整，无法登记新文档")
-    pending = (precheck or "").strip().lower() in ("1", "true", "yes")
     user_id = user.id
     user_email = user.email
 
@@ -160,6 +181,7 @@ async def upload_docx(
             user_id=user_id,
             user_email=user_email,
             owner_key=owner_key_of(user), persist=not pending,
+            **options,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Word 文档解析失败: {str(e)}")
@@ -218,7 +240,7 @@ async def get_word_session_progress(
     """获取 Word 会话的优化处理进度（与 txt 优化进度接口对齐）"""
     session, _ = session_and_user
     changes = {}
-    if since is not None and session.get("current_position", 0) > since:
+    if session.get("processing_mode") != CNKI_REWRITE and since is not None and session.get("current_position", 0) > since:
         current = get_session(session["session_id"])
         if current:
             changes = {
@@ -253,10 +275,16 @@ async def get_word_session(session_and_user: tuple = Depends(get_user_word_sessi
 async def retry_word(background_tasks: BackgroundTasks, session_and_user: tuple = Depends(get_user_word_session)):
     existing, _ = session_and_user
     sid = existing["session_id"]
-    if (session_summary(sid) or {}).get("status") != "failed":
-        raise HTTPException(status_code=409, detail="当前任务无需重试")
-    session = merge_suggestions(sid, {}, status="processing", current_stage="generating", current_position=0,
-                                error_message=None, completed_at=None)
+    from app.services.word_locks import session_lock
+    with session_lock(sid):
+        state = session_summary(sid) or {}
+        if state.get("status") != "failed":
+            raise HTTPException(status_code=409, detail="当前任务无需重试")
+        if state.get("locked"):
+            raise HTTPException(status_code=423, detail="请先解除定稿锁定")
+        stage = "rewriting" if state.get("processing_mode") == CNKI_REWRITE else "generating"
+        session = merge_suggestions(sid, {}, status="processing", current_stage=stage, current_position=0,
+                                    error_message=None, completed_at=None)
     background_tasks.add_task(process_word_session_full, sid)
     return session
 
@@ -272,6 +300,8 @@ async def generate_suggestion_for_sentence(
     与后台重新生成使用同一套输入。已有完整建议且未要求换一批时不调用模型。
     """
     existing, _ = session_and_user
+    if existing.get("processing_mode") == CNKI_REWRITE:
+        raise HTTPException(status_code=400, detail="知网降重直接生成改稿，请查看修改对比或手动编辑")
     session_id = existing["session_id"]
     try:
         updated = await word_opt_service.regenerate_sentence(
@@ -379,7 +409,7 @@ async def get_word_docx_file(session_and_user: tuple = Depends(get_user_word_ses
     session, _ = session_and_user
     session_id = session["session_id"]
     try:
-        stream = export_modified_docx(session_id)
+        stream = await run_in_threadpool(export_modified_docx, session_id)
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except FileNotFoundError as e:
@@ -401,12 +431,12 @@ async def get_word_docx_file(session_and_user: tuple = Depends(get_user_word_ses
 
 
 @router.get("/session/{session_id}/export")
-async def export_word(session_and_user: tuple = Depends(get_user_word_session)):
+async def export_word(session_and_user: tuple = Depends(get_user_word_session), include_review: bool = False):
     """导出替换修改后的 Word (.docx) 文件"""
     session, _ = session_and_user
     session_id = session["session_id"]
     try:
-        stream = export_modified_docx(session_id)
+        stream = await run_in_threadpool(export_modified_docx, session_id, include_review=include_review)
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except FileNotFoundError as e:
@@ -415,7 +445,8 @@ async def export_word(session_and_user: tuple = Depends(get_user_word_session)):
         raise HTTPException(status_code=500, detail=f"生成 Word 导出失败: {str(e)}")
 
     filename = session.get("filename", "document.docx")
-    encoded_filename = quote(f"[已降重]_{filename}")
+    prefix = "[复核批注]" if include_review else "[已降重]"
+    encoded_filename = quote(f"{prefix}_{filename}")
 
     return Response(
         content=stream.getvalue(),

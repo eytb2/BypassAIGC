@@ -11,6 +11,7 @@ import { optimizationAPI, wordOptAPI, wordDocsAPI, authAPI } from '../api';
 import UploadConfirmDialog from '../components/word/UploadConfirmDialog';
 import WordDocumentHistory from '../components/word/WordDocumentHistory';
 import VersionCompareDialog from '../components/word/VersionCompareDialog';
+import { CNKI_REWRITE, matchesRewriteMethod, rewriteMethods, rewriteMode } from '../components/word/cnkiRewrite.mjs';
 
 // 各模式原理与详细配置
 const MODES_CONFIG = [
@@ -56,7 +57,9 @@ const MODES_CONFIG = [
   }
 ];
 
+const WORD_MODES = [...MODES_CONFIG, rewriteMode];
 const MODE_NAMES = {
+  [CNKI_REWRITE]: rewriteMode.title,
   paper_polish: '论文润色',
   paper_enhance: '论文增强',
   paper_polish_enhance: '润色 + 增强',
@@ -253,6 +256,13 @@ const WorkspacePage = () => {
   const [taskTab, setTaskTab] = useState('word'); // 'text' | 'word' - 默认进入 Word 全文处理
   const [text, setText] = useState('');
   const [processingMode, setProcessingMode] = useState('paper_polish_enhance');
+  const [useRewrite, setUseRewrite] = useState(false);
+  const [protectedTerms, setProtectedTerms] = useState('');
+  const [rewriteMethod, setRewriteMethod] = useState('local');
+  const aiReview = rewriteMethod === 'review';
+  const aiRewrite = rewriteMethod === 'context';
+  const wordMode = useRewrite ? CNKI_REWRITE : processingMode;
+  const activeMode = taskTab === 'word' ? wordMode : processingMode;
   const [sessions, setSessions] = useState([]);
   const [wordSessions, setWordSessions] = useState([]);
   const [queueStatus, setQueueStatus] = useState(null);
@@ -345,7 +355,7 @@ const WorkspacePage = () => {
   }, []);
 
   const handleUploadWordFile = async (file) => {
-    if (!file) return;
+    if (!file || isUploadingWord || precheckRef.current) return;
     if (!file.name.toLowerCase().endsWith('.docx')) {
       toast.error('请上传 .docx 格式的 Word 文档');
       return;
@@ -353,12 +363,21 @@ const WorkspacePage = () => {
 
     try {
       setIsUploadingWord(true);
+      if (useRewrite) setRewriteMethod('local');
       toast.loading('正在解析 Word 文档并比较已有版本...', { id: 'word-upload' });
       // 预检上传：只解析并在本人范围内与已有版本比较，不调用模型，也不登记文档。
-      const res = await wordOptAPI.uploadDocx(file, processingMode, null, { precheck: true });
+      const res = await wordOptAPI.uploadDocx(file, wordMode, null, {
+        precheck: true, ...(useRewrite ? { protectedTerms, aiReview, ...(aiRewrite && { aiRewrite }) } : {}),
+      });
       toast.dismiss('word-upload');
       if (res.data?.precheck) {
-        setPrecheck({ sessionId: res.data.session_id, filename: res.data.filename, result: res.data.precheck });
+        if (useRewrite && !matchesRewriteMethod(rewriteMethod, res.data)) {
+          await wordDocsAPI.discardPrecheck(res.data.session_id);
+          toast.error('服务器未确认本次改写方式，已取消上传。请刷新后重试。');
+          return;
+        }
+        setPrecheck({ sessionId: res.data.session_id, filename: res.data.filename,
+          result: res.data.precheck, rewrite: useRewrite, aiReview, aiRewrite });
       } else {
         // 旧版后端不支持预检：保持原有流程。
         setActiveWordSession(res.data.session_id);
@@ -407,7 +426,7 @@ const WorkspacePage = () => {
         navigate(`/word-session/${existingSessionId}`);
         return;
       }
-      toast.loading('正在保存并开始生成建议...', { id: 'word-link' });
+      toast.loading(current.rewrite ? '正在保存并生成改稿…' : '正在保存并开始生成建议...', { id: 'word-link' });
       await wordDocsAPI.confirmLink(sessionId, documentId, parentSessionId);
       precheckRef.current = null;
       setPrecheck(null);
@@ -718,10 +737,11 @@ const WorkspacePage = () => {
                 <div className="text-[15px] text-black">
                   <p className="font-semibold mb-1 text-ios-blue">当前模式说明</p>
                   <p className="text-gray-700 leading-relaxed">
-                    {processingMode === 'paper_polish' && '仅进行论文润色，提升文本的学术性和表达质量。'}
-                    {processingMode === 'paper_enhance' && '直接进行原创性增强，跳过润色阶段，适合已经润色过的文本。'}
-                    {processingMode === 'paper_polish_enhance' && '先进行论文润色，然后自动进行原创性增强，两阶段处理。'}
-                    {processingMode === 'emotion_polish' && '专为感情文章设计，生成更自然、更具人性化的表达。'}
+                    {activeMode === 'paper_polish' && '仅进行论文润色，提升文本的学术性和表达质量。'}
+                    {activeMode === 'paper_enhance' && '直接进行原创性增强，跳过润色阶段，适合已经润色过的文本。'}
+                    {activeMode === 'paper_polish_enhance' && '先进行论文润色，然后自动进行原创性增强，两阶段处理。'}
+                    {activeMode === 'emotion_polish' && '专为感情文章设计，生成更自然、更具人性化的表达。'}
+                    {activeMode === CNKI_REWRITE && '确认上传后自动生成一份改稿，可逐句对比、还原和导出。此模式不连接知网，也不预测检测结果。'}
                   </p>
                 </div>
               </div>
@@ -738,7 +758,7 @@ const WorkspacePage = () => {
               <div className="flex bg-gray-100 p-1 rounded-xl mb-5 max-w-md">
                 <button
                   type="button"
-                  onClick={() => setTaskTab('text')}
+                  onClick={() => { setTaskTab('text'); setRewriteMethod('local'); }}
                   className={`flex-1 py-1.5 px-3 rounded-lg font-medium text-[13px] transition-all flex items-center justify-center gap-1.5 ${
                     taskTab === 'text'
                       ? 'bg-white text-black shadow-xs font-semibold'
@@ -762,7 +782,7 @@ const WorkspacePage = () => {
                   <span
                     onClick={(e) => {
                       e.stopPropagation();
-                      setShowPrincipleModal('overview');
+                      setShowPrincipleModal(useRewrite ? CNKI_REWRITE : 'overview');
                     }}
                     className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-100 text-amber-700 hover:bg-amber-200 text-[11px] font-bold cursor-pointer transition-colors ml-0.5"
                     title="点击查看去 AIGC & 降重核心原理"
@@ -774,7 +794,7 @@ const WorkspacePage = () => {
 
               {taskTab === 'word' ? (
                 <div className="space-y-5">
-                  {/* 处理模式选择 - 与 txt 文本模式一致 */}
+                  {/* Word 独有的整段改写模式不会进入纯文本任务 */}
                   <div>
                     <div className="mb-2 ml-1">
                       <label className="text-[13px] font-medium text-ios-gray uppercase tracking-wide">
@@ -782,11 +802,11 @@ const WorkspacePage = () => {
                       </label>
                     </div>
                     <div className="space-y-3">
-                      {MODES_CONFIG.map((mode) => (
+                      {WORD_MODES.map((mode) => (
                         <label
                           key={mode.id}
                           className={`flex items-center justify-between p-3.5 rounded-xl cursor-pointer transition-all border ${
-                            processingMode === mode.id
+                            wordMode === mode.id
                               ? 'bg-blue-50 border-ios-blue ring-1 ring-ios-blue/20'
                               : 'bg-white border-gray-200 hover:bg-gray-50'
                           }`}
@@ -796,13 +816,19 @@ const WorkspacePage = () => {
                               type="radio"
                               name="processingModeWord"
                               value={mode.id}
-                              checked={processingMode === mode.id}
-                              onChange={(e) => setProcessingMode(e.target.value)}
+                              checked={wordMode === mode.id}
+                              onChange={() => {
+                                setUseRewrite(mode.id === CNKI_REWRITE);
+                                if (mode.id !== CNKI_REWRITE) {
+                                  setProcessingMode(mode.id);
+                                  setRewriteMethod('local');
+                                }
+                              }}
                               className="mr-3 w-5 h-5 text-ios-blue focus:ring-ios-blue border-gray-300 flex-shrink-0"
                             />
                             <div className="min-w-0 pr-2">
                               <div className="flex items-center gap-2">
-                                <span className={`font-semibold text-[15px] ${processingMode === mode.id ? 'text-ios-blue' : 'text-black'}`}>
+                                <span className={`font-semibold text-[15px] ${wordMode === mode.id ? 'text-ios-blue' : 'text-black'}`}>
                                   {mode.title}
                                 </span>
                                 <span className="text-[11px] px-1.5 py-0.5 rounded bg-blue-100/70 text-ios-blue font-medium hidden sm:inline">
@@ -819,6 +845,36 @@ const WorkspacePage = () => {
                     </div>
                   </div>
 
+                  {useRewrite && (
+                    <div className="rounded-xl border border-gray-200 px-4 py-3 text-[13px]">
+                      <fieldset disabled={isUploadingWord}>
+                        <legend className="mb-2 font-semibold text-gray-900">处理方式 <span className="ml-1 font-normal text-xs text-gray-500">仅本次上传</span></legend>
+                        <div className="flex flex-wrap gap-x-4 gap-y-2">
+                          {rewriteMethods.map(method => (
+                            <label key={method.id} className="flex items-center gap-1.5 cursor-pointer">
+                              <input type="radio" name="rewriteMethod" value={method.id}
+                                aria-label={method.id === 'local' ? method.name : '仅本次开启 ' + method.name}
+                                checked={rewriteMethod === method.id} onChange={() => setRewriteMethod(method.id)} />
+                              {method.name}
+                            </label>
+                          ))}
+                        </div>
+                        <p aria-live="polite" className="mt-2 text-xs leading-relaxed text-gray-600">
+                          {rewriteMethods.find(method => method.id === rewriteMethod).description}
+                        </p>
+                        {(aiReview || aiRewrite) && <p className="mt-1 text-xs leading-relaxed text-amber-800">
+                          确认后，符合条件的原文、大纲、本地改稿和{aiRewrite ? '相关上下文' : '替换清单'}会分批发送给配置的主润色模型，可能产生费用。文中的保护词也会随正文发送。
+                        </p>}
+                      </fieldset>
+                      <details className="mt-3 border-t border-gray-100 pt-2">
+                        <summary className="cursor-pointer font-medium text-gray-700">保持原样的术语（选填）</summary>
+                        <textarea rows={2} maxLength={2000} value={protectedTerms} aria-label="保护词"
+                          onChange={event => setProtectedTerms(event.target.value)}
+                          placeholder="多个术语用逗号或换行分隔，最多 50 个"
+                          className="mt-1.5 block w-full rounded-lg border border-gray-200 p-2" />
+                      </details>
+                    </div>
+                  )}
                   <div
                     onDragOver={(e) => e.preventDefault()}
                     onDrop={(e) => {
@@ -851,7 +907,8 @@ const WorkspacePage = () => {
                       {isUploadingWord ? '正在解析 Word 文档中...' : '上传 Word 文档 (.docx)'}
                     </h3>
                     <p className="text-[13px] text-gray-500 max-w-md mx-auto leading-relaxed mb-6">
-                      完整还原论文排版格式，智能标红待修改的高危/模板语句。点击红句即可查看 3 条高质量学术改写建议并一键替换确认，最终可直接导出修改后的 Word 文档。
+                      {useRewrite ? '逐段处理中文正文，原始文件保留。自动改写的内容会标绿，点击即可对照原文。'
+                        : '完整还原论文排版格式，智能标红待修改的高危/模板语句。点击红句即可查看 3 条高质量学术改写建议并一键替换确认，最终可直接导出修改后的 Word 文档。'}
                     </p>
                     <button
                       type="button"
@@ -1030,7 +1087,9 @@ const WorkspacePage = () => {
                     <div className="flex justify-between text-[13px] mb-2 font-medium">
                       <span className="text-ios-gray">
                         当前阶段: <span className="text-black">
-                          {currentActiveWordSessionData.current_stage === 'scanning'
+                          {currentActiveWordSessionData.processing_mode === CNKI_REWRITE
+                            ? '正在逐段改写并记录修改对比…'
+                            : currentActiveWordSessionData.current_stage === 'scanning'
                             ? '正在扫描文档版式与AIGC高危句段...'
                             : currentActiveWordSessionData.current_stage === 'generating'
                             ? `正在为需要优化的句段生成 3 条改写推荐方案 (${(currentActiveWordSessionData.current_position || 0) + 1} / ${currentActiveWordSessionData.total_to_process || currentActiveWordSessionData.need_mod_count || 1} 处)`
@@ -1080,7 +1139,7 @@ const WorkspacePage = () => {
                 <div className="flex bg-gray-100 p-0.5 rounded-lg text-[12px] font-medium">
                   <button
                     type="button"
-                    onClick={() => setTaskTab('text')}
+                    onClick={() => { setTaskTab('text'); setRewriteMethod('local'); }}
                     className={`px-2 py-0.5 rounded-md transition-all ${
                       taskTab === 'text' ? 'bg-white text-black shadow-xs font-semibold' : 'text-gray-500'
                     }`}
@@ -1222,6 +1281,9 @@ const WorkspacePage = () => {
           key={precheck.sessionId}
           sessionId={precheck.sessionId}
           precheck={precheck.result}
+          rewrite={precheck.rewrite}
+          aiReview={precheck.aiReview}
+          aiRewrite={precheck.aiRewrite}
           filename={precheck.filename}
           documents={precheckDocuments}
           busy={linking}
@@ -1284,7 +1346,7 @@ const WorkspacePage = () => {
               >
                 🔍 核心原理总览
               </button>
-              {MODES_CONFIG.map((m) => (
+              {WORD_MODES.map((m) => (
                 <button
                   key={m.id}
                   onClick={() => setShowPrincipleModal(m.id)}
@@ -1353,7 +1415,7 @@ const WorkspacePage = () => {
                 </div>
               ) : (
                 (() => {
-                  const currentMode = MODES_CONFIG.find(m => m.id === showPrincipleModal) || MODES_CONFIG[0];
+                  const currentMode = WORD_MODES.find(m => m.id === showPrincipleModal) || MODES_CONFIG[0];
                   return (
                     <div className="space-y-4">
                       <div className="bg-gray-50 border border-gray-200/80 rounded-xl p-4">
@@ -1398,7 +1460,9 @@ const WorkspacePage = () => {
                         <Info className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
                         <div>
                           <strong>使用建议：</strong>
-                          {currentMode.id === 'paper_polish_enhance'
+                          {currentMode.id === CNKI_REWRITE
+                            ? '导出前请核对事实、专业术语和改写后的含义。本模式不接入知网，也不承诺检测分数。'
+                            : currentMode.id === 'paper_polish_enhance'
                             ? '这是针对毕业论文、学术专著的最强方案，一次性兼顾破除 AIGC 痕迹与提升学术润色质量。'
                             : currentMode.id === 'paper_enhance'
                             ? '若论文查重报告中 AIGC 疑似度过高（如 > 40%），建议首选此模式进行深度句式打破与去痕。'

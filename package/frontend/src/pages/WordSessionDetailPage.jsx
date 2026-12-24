@@ -13,8 +13,11 @@ import SentenceHistoryPanel from '../components/word/SentenceHistoryPanel';
 import FragmentPanel, { SelectionMenu } from '../components/word/FragmentPanel';
 import { alignWordWhitespace, bodyParagraphs, readSelection } from '../components/word/wordSelection';
 import VersionToolbar from '../components/word/VersionToolbar';
+import RewriteComparison from '../components/word/RewriteComparison';
+import { CNKI_REWRITE, hasReview as includesReview, reviewEntries, reviewMarkdown, rewriteMode } from '../components/word/cnkiRewrite.mjs';
 
 const MODE_NAMES = {
+  [CNKI_REWRITE]: rewriteMode.title,
   paper_polish_enhance: '学术改写 + 增强',
   paper_polish: '论文降重润色',
   paper_enhance: '深度降重去痕',
@@ -215,6 +218,10 @@ const WordSessionDetailPageContent = () => {
 
   // 基础状态
   const [session, setSession] = useState(null);
+  const isRewrite = session?.processing_mode === CNKI_REWRITE;
+  const rewriteWaiting = isRewrite && session.status === 'processing';
+  const reviewing = rewriteWaiting && session.current_stage === 'reviewing';
+  const rewritingContext = rewriteWaiting && session.current_stage === 'context_rewriting';
   const [loading, setLoading] = useState(true);
 
   // 交互与AI建议状态
@@ -291,13 +298,23 @@ const WordSessionDetailPageContent = () => {
         for (let pIdx = 0; pIdx < data.paragraphs.length; pIdx++) {
           const p = data.paragraphs[pIdx];
           if (Array.isArray(p?.sentences)) {
-            const firstRed = p.sentences.find(s => s && s.needs_mod && !s.is_applied);
+            const firstRed = p.sentences.find(s => s && s.needs_mod && (
+              data.processing_mode === CNKI_REWRITE ? data.status === 'completed' : !s.is_applied
+            ));
             if (firstRed) {
               setSelectedSentenceId(firstRed.id);
               setSelectedParagraphIndex(pIdx);
               hasAutoSelectedRef.current = true;
               break;
             }
+          }
+        }
+        if (!hasAutoSelectedRef.current && data.status === 'completed' && includesReview(data)) {
+          const first = reviewEntries(data)[0];
+          if (first) {
+            setSelectedSentenceId(first.sentence.id);
+            setSelectedParagraphIndex(first.paragraph - 1);
+            hasAutoSelectedRef.current = true;
           }
         }
       }
@@ -347,7 +364,8 @@ const WordSessionDetailPageContent = () => {
             ...p, sentences: p.sentences.map(s => changes[s.id] && !s.suggestions?.length
               ? { ...s, ...changes[s.id] } : s),
           })) : prev.paragraphs;
-          return { ...prev, paragraphs, progress: data.progress, current_position: data.current_position };
+          return { ...prev, paragraphs, progress: data.progress, current_position: data.current_position,
+            current_stage: data.current_stage ?? prev.current_stage };
         });
       } catch (err) {
         if (err.response?.status === 404) {
@@ -408,6 +426,7 @@ const WordSessionDetailPageContent = () => {
 
   // 选择仅在当前句、当前正文和当前批次的建议内有效。进度轮询不会改变选择。
   const sentence = selectedSentenceData?.sentence;
+  const readOnlyLayout = Boolean(isRewrite && selectedSentenceData?.paragraph.complex_content);
   const savedText = sentence?.current_text || sentence?.original_text;
   const candidate = sentence?.suggestions?.[choice?.index];
   const selectedSuggestion = choice && choice.sentenceId === selectedSentenceId &&
@@ -431,12 +450,13 @@ const WordSessionDetailPageContent = () => {
   }, [sentence, savedText, isApplying, isGenerating]);
 
   const toggleCustomMode = useCallback(() => {
+    if (readOnlyLayout) return;
     if (!isCustomMode) {
       setCustomText(selectedSuggestion?.text || savedText || '');
       setChoice(null);
     }
     setIsCustomMode(!isCustomMode);
-  }, [isCustomMode, selectedSuggestion, savedText]);
+  }, [isCustomMode, selectedSuggestion, savedText, readOnlyLayout]);
 
   // 3. 调用大模型生成 3 条修改建议 (useCallback 化，避免 stale closure)
   const handleGenerateSuggestions = useCallback(async (sentenceId, force = false) => {
@@ -482,7 +502,7 @@ const WordSessionDetailPageContent = () => {
     // 只有复制时选中的句子才会生成，其余句子只是点击查看，不会因此调用模型。
     // 需要时由用户点击「换一批」或「点击重新生成」。
     const hasExplicitTargets = session.regenerate_mode === 'explicit';
-    if (!session.locked && !sentence.is_applied && !hasExplicitTargets && session.status === 'completed' && sentence.needs_mod && (!sentence.suggestions || sentence.suggestions.length === 0)) {
+    if (!isRewrite && !session.locked && !sentence.is_applied && !hasExplicitTargets && session.status === 'completed' && sentence.needs_mod && (!sentence.suggestions || sentence.suggestions.length === 0)) {
       handleGenerateSuggestions(sentence.id, false);
     }
   }, [selectedSentenceId, handleGenerateSuggestions]);
@@ -515,6 +535,13 @@ const WordSessionDetailPageContent = () => {
     if ((session.revision || 0) !== revision) {
       toast.error('文档已更新，请重新划选');
       return;
+    }
+    if (mode !== 'review' && isRewrite) {
+      const selected = new Set(parts.map(part => part.sentence_id));
+      if (session.paragraphs.some(p => p.complex_content && p.sentences.some(s => selected.has(s.id)))) {
+        toast.error('选区含图片、域或公式等复杂格式，请在 Word 中编辑后再导入');
+        return;
+      }
     }
     setChoice(null);
     setIsCustomMode(false);
@@ -587,9 +614,23 @@ const WordSessionDetailPageContent = () => {
         // 采用旧句后原 DOM 中仍是上一步的文字，必须先按标记更新，不能按新文字查找。
         const el = rendered.get(sentence.id) || target;
         const manual = sentence.manual_target || pendingIds.has(sentence.id) || activePart?.sentence_id === sentence.id;
-        if (el && (sentence.needs_mod || manual) && key) {
+        const hasReview = includesReview(currentSession) && sentence.review;
+        if (el && (sentence.needs_mod || manual || hasReview) && key) {
           const searchText = el.textContent.startsWith(text, offset) ? text : key;
           wrapRangeInElement(el, searchText, sentence, select, justAppliedIdRef.current === sentence.id, offset);
+          if (currentSession.processing_mode === CNKI_REWRITE) {
+            const mark = el.querySelector('mark[data-sentence-id="' + sentence.id + '"]');
+            if (mark) {
+              mark.title = sentence.is_applied ? '查看修改对比' : '已还原，查看修改历史';
+              if (hasReview) {
+                mark.title = sentence.review.text === sentence.current_text ? '查看 AI 复核记录' : '查看旧稿复核记录';
+                mark.classList.add('docx-aigc-reviewed');
+              }
+              if (!sentence.is_applied && !manual) {
+                mark.classList.replace('docx-aigc-need-mod', hasReview ? 'docx-aigc-review' : 'docx-aigc-restored');
+              }
+            }
+          }
           if (manual && !sentence.is_applied) {
             const mark = el.querySelector(`[data-sentence-id="${sentence.id}"]`);
             if (mark) {
@@ -686,10 +727,13 @@ const WordSessionDetailPageContent = () => {
   }, [sessionId, highlightSentencesInDocxDOM]);
 
   useEffect(() => {
-    if (!loading && session && !docxRenderedRef.current) {
+    // The automatic draft is published together with its history. Fetch the
+    // rendered file after publication so the original does not stay on screen.
+    if (rewriteWaiting) docxRenderedRef.current = false;
+    if (!loading && session && !rewriteWaiting && !docxRenderedRef.current) {
       renderDocxDocument();
     }
-  }, [loading, session, renderDocxDocument]);
+  }, [loading, session, renderDocxDocument, rewriteWaiting]);
 
   useLayoutEffect(() => {
     if (docxRenderedRef.current && !isRenderingRef.current && session) {
@@ -762,7 +806,7 @@ const WordSessionDetailPageContent = () => {
         toast.error('自定义内容不能为空');
         return;
       }
-      targetText = customText.trim();
+      targetText = isRewrite ? customText : customText.trim();
     } else {
       if (!selectedSuggestion || alreadyApplied) return;
       targetText = selectedSuggestion.text;
@@ -775,6 +819,11 @@ const WordSessionDetailPageContent = () => {
       justAppliedIdRef.current = sentence.id;
       setChoice(null);
       setSession(res.data);
+      if (isRewrite) {
+        setIsCustomMode(false);
+        toast.success('已保存修改');
+        return;
+      }
       toast.success(sentence.is_applied ? '已成功切换采纳方案！' : '已确认接受采纳修改！');
 
       // 自动跳转至下一处
@@ -789,7 +838,7 @@ const WordSessionDetailPageContent = () => {
     } finally {
       setIsApplying(false);
     }
-  }, [sentence, session, isApplying, isGenerating, isCustomMode, customText, selectedSuggestion, alreadyApplied, sessionId, autoAdvance, currentModIndex, allModSentences.length, handleNext]);
+  }, [sentence, session, isApplying, isGenerating, isCustomMode, customText, selectedSuggestion, alreadyApplied, sessionId, autoAdvance, currentModIndex, allModSentences.length, handleNext, isRewrite]);
 
   // 9. 还原为原句文本
   const handleRestore = useCallback(async () => {
@@ -799,17 +848,18 @@ const WordSessionDetailPageContent = () => {
       const res = await wordOptAPI.restoreSentence(sessionId, sentence.id, session.revision);
       setChoice(null);
       setSession(res.data);
-      if (sentence.manual_target && !pendingIds.has(sentence.id)) {
+      if (sentence.manual_target && !sentence.review && !pendingIds.has(sentence.id)) {
         setSelectedSentenceId(id => id === sentence.id ? null : id);
       }
-      toast.success('已还原为采纳前原文');
+      setIsCustomMode(false);
+      toast.success(isRewrite ? '已还原为原文' : '已还原为采纳前原文');
     } catch (err) {
       console.error('还原失败:', err);
       toast.error('还原失败');
     } finally {
       setIsApplying(false);
     }
-  }, [sentence, session, sessionId, isApplying, pendingIds]);
+  }, [sentence, session, sessionId, isApplying, pendingIds, isRewrite]);
 
   // 10. 一键采纳全部首选方案（精准反馈采纳数与跳过数）
   const handleBatchApplyAll = async () => {
@@ -853,6 +903,7 @@ const WordSessionDetailPageContent = () => {
         return;
       }
       if (fragment) return;
+      if (isRewrite && (['1', '2', '3', 'r', 'R', 'Enter'].includes(e.key) || rewriteWaiting)) return;
       const tag = e.target.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || e.target.isContentEditable) {
         return;
@@ -872,7 +923,7 @@ const WordSessionDetailPageContent = () => {
       } else if (e.key === 'Enter') {
         e.preventDefault();
         handleApply();
-      } else if (e.key === 'u' || e.key === 'U') {
+      } else if ((e.key === 'u' || e.key === 'U') && !(isRewrite && isCustomMode)) {
         e.preventDefault();
         handleRestore();
       } else if (e.key === 'r' || e.key === 'R') {
@@ -882,7 +933,7 @@ const WordSessionDetailPageContent = () => {
         }
       } else if (e.key === 'c' || e.key === 'C') {
         e.preventDefault();
-        toggleCustomMode();
+        if (!isRewrite || (sentence && !session.locked)) toggleCustomMode();
       } else if (e.key === '?' || (e.shiftKey && e.key === '/')) {
         e.preventDefault();
         setShowShortcutsModal(prev => !prev);
@@ -893,6 +944,11 @@ const WordSessionDetailPageContent = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
     showShortcutsModal,
+    isRewrite,
+    rewriteWaiting,
+    isCustomMode,
+    session,
+    sentence,
     showBatchConfirmModal,
     selection,
     fragment,
@@ -908,11 +964,11 @@ const WordSessionDetailPageContent = () => {
   ]);
 
   // 12. 导出 Word (.docx)
-  const handleExportWord = () => {
-    const url = wordOptAPI.exportDocxUrl(sessionId);
+  const handleExportWord = (includeReview = false) => {
+    const url = wordOptAPI.exportDocxUrl(sessionId, includeReview);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `[已降重]_${session?.filename || 'document.docx'}`;
+    link.download = `${includeReview ? '[复核批注]' : '[已降重]'}_${session?.filename || 'document.docx'}`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -927,7 +983,8 @@ const WordSessionDetailPageContent = () => {
     content += `- **文档名称**: ${session.filename || '未命名文档'}\n`;
     content += `- **生成时间**: ${new Date().toLocaleString()}\n`;
     content += `- **处理模式**: ${MODE_NAMES[session.processing_mode] || '润色 + 增强'}\n`;
-    content += `- **采纳进度**: 已采纳 ${session.modified_count || 0} / 待优化 ${session.need_mod_count || 0} 处 (${needModCount > 0 ? Math.round(((session.modified_count || 0) / needModCount) * 100) : 100}%)\n\n`;
+    content += isRewrite ? `- 当前已改 ${modifiedCount} 句，本次自动改写 ${session.rewrite_summary?.edits || 0} 处\n\n`
+      : `- **采纳进度**: 已采纳 ${session.modified_count || 0} / 待优化 ${session.need_mod_count || 0} 处 (${needModCount > 0 ? Math.round(((session.modified_count || 0) / needModCount) * 100) : 100}%)\n\n`;
     content += `---\n\n## 详细修改对照清单\n\n`;
 
     let count = 0;
@@ -936,6 +993,16 @@ const WordSessionDetailPageContent = () => {
         p.sentences.forEach(s => {
           if (s && s.needs_mod) {
             count++;
+            if (isRewrite) {
+              const exact = s.rewrite?.after === s.current_text;
+              content += `### 第 ${count} 处 · ${s.is_applied ? '已修改' : '已还原'}\n`;
+              content += `- 修改前　${exact ? s.rewrite.before : s.original_text}\n- 当前文字　${s.current_text}\n`;
+              if (exact) s.rewrite.edits.forEach(e => {
+                content += `  - ${e.before} → ${e.after}（${e.reason}）\n`;
+              });
+              content += '\n';
+              return;
+            }
             const status = s.is_applied ? '✅ 已采纳' : '⏳ 待修改';
             content += `### 第 ${count} 处 [${status}]\n`;
             content += `- **采纳前原文**: ${s.original_text}\n`;
@@ -962,6 +1029,7 @@ const WordSessionDetailPageContent = () => {
       }
     });
 
+    if (isRewrite) content += reviewMarkdown(session);
     const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -979,7 +1047,7 @@ const WordSessionDetailPageContent = () => {
       <div className="min-h-screen bg-gray-50 flex items-center justify-center">
         <div className="text-center">
           <Loader2 className="w-10 h-10 text-ios-blue animate-spin mx-auto mb-3" />
-          <p className="text-gray-600 text-[15px]">正在解析 Word 文档并扫描 AIGC 特征...</p>
+          <p className="text-gray-600 text-[15px]">正在读取 Word 文档…</p>
         </div>
       </div>
     );
@@ -1027,28 +1095,29 @@ const WordSessionDetailPageContent = () => {
           {session.status === 'failed' ? null : session.status === 'processing' ? (
             <div className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 text-[12px] font-semibold border border-amber-200 flex-shrink-0">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              <span>全量检索中 {Number(session.progress || 0).toFixed(0)}%</span>
+              <span>{rewritingContext ? 'AI 上下文改写中' : reviewing ? 'AI 通读复核中' : isRewrite ? '正在改写' : '全量检索中'} {Number(session.progress || 0).toFixed(0)}%</span>
             </div>
           ) : (
             <div className="hidden md:flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 text-[12px] font-semibold border border-emerald-200 flex-shrink-0">
               <CheckCircle className="w-3.5 h-3.5" />
-              <span>检索已就绪</span>
+              <span>{isRewrite ? '改稿已保存' : '检索已就绪'}</span>
             </div>
           )}
 
           {/* 进度提示徽章 (超大屏展示) */}
-          <div className="hidden xl:flex items-center gap-2 bg-gray-100 px-3 py-1 rounded-full text-[12px] flex-shrink-0">
+          {isRewrite ? <span className="hidden xl:block text-xs text-gray-600">当前已改 {modifiedCount} 句</span>
+          : <div className="hidden xl:flex items-center gap-2 bg-gray-100 px-3 py-1 rounded-full text-[12px] flex-shrink-0">
             <span className="text-gray-500">采纳进度:</span>
             <span className="font-semibold text-gray-800">
               {modifiedCount} / {needModCount} 处已采纳
             </span>
             <span className="text-emerald-600 font-bold">({progressPercent}%)</span>
-          </div>
+          </div>}
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-3 flex-shrink-0">
           {/* 一键采纳全部首选方案 */}
-          <button
+          {!isRewrite && <button
             onClick={() => setShowBatchConfirmModal(true)}
             disabled={isLocked || session.status === 'processing' || modifiedCount >= needModCount || isApplying}
             className="flex items-center gap-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200/80 font-medium py-1 px-2 sm:py-1.5 sm:px-3 rounded-lg sm:rounded-xl transition-all text-[12px] sm:text-[13px] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap flex-shrink-0"
@@ -1065,7 +1134,7 @@ const WordSessionDetailPageContent = () => {
             <Zap className="w-3.5 h-3.5 text-amber-600 flex-shrink-0" />
             <span className="hidden sm:inline">一键采纳全部</span>
             <span className="sm:hidden">一键采纳</span>
-          </button>
+          </button>}
 
           {/* 快捷键提示按钮 (大屏展示) */}
           <button
@@ -1079,6 +1148,7 @@ const WordSessionDetailPageContent = () => {
           {/* 导出修改对照清单 (大屏展示) */}
           <button
             onClick={handleExportComparison}
+            disabled={rewriteWaiting}
             className="hidden md:flex items-center gap-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 font-medium py-1.5 px-3 rounded-xl transition-all text-[13px] flex-shrink-0"
             title="导出包含原句、改写句、字数变化及优化理由的 Markdown 清单"
           >
@@ -1088,7 +1158,8 @@ const WordSessionDetailPageContent = () => {
 
           {/* 导出 Word 文档 */}
           <button
-            onClick={handleExportWord}
+            onClick={() => handleExportWord()}
+            disabled={rewriteWaiting}
             className="flex items-center gap-1 sm:gap-2 bg-ios-blue hover:bg-blue-600 active:scale-[0.98] text-white font-medium py-1 px-2.5 sm:py-1.5 sm:px-4 rounded-lg sm:rounded-xl shadow-xs transition-all text-[12px] sm:text-[14px] whitespace-nowrap flex-shrink-0"
           >
             <Download className="w-3.5 h-3.5 sm:w-4 sm:h-4 flex-shrink-0" />
@@ -1121,7 +1192,7 @@ const WordSessionDetailPageContent = () => {
           }`}
         >
           <Sparkles className="w-3.5 h-3.5 text-ios-blue" />
-          <span>AI 建议方案</span>
+          <span>{isRewrite ? '修改对比' : 'AI 建议方案'}</span>
           {selectedSentenceData && (
             <span className="w-1.5 h-1.5 rounded-full bg-ios-blue" />
           )}
@@ -1143,20 +1214,20 @@ const WordSessionDetailPageContent = () => {
           <div className="flex items-center gap-2">
             <Loader2 className="w-4 h-4 animate-spin text-white flex-shrink-0" />
             <span className="font-medium">
-              后台正在对全篇 Word 文档进行全量 AIGC 特征检索与优化建议预生成...
+              {rewritingContext ? 'AI 正在结合上下文改写，系统会逐段核对数字、引文和术语…' : reviewing ? 'AI 正在复核本地替换并标注疑点…' : isRewrite ? '正在逐段生成改稿和修改对比…' : '后台正在对全篇 Word 文档进行全量 AIGC 特征检索与优化建议预生成...'}
             </span>
             <span className="bg-blue-700/80 px-2 py-0.5 rounded text-[12px] font-mono">
               {Number(session.progress || 0).toFixed(1)}% (已完成 {session.current_position || 0} / {session.total_to_process || session.need_mod_count || 1} 处)
             </span>
           </div>
           <span className="text-blue-100 text-[12px] hidden md:inline">
-            待优化句段已标红，已采纳句段已标绿，按 J/K 可快速翻阅，按 1/2/3 挑选方案
+            {isRewrite ? '生成后自动保存改稿，可以逐句还原' : '待优化句段已标红，已采纳句段已标绿，按 J/K 可快速翻阅，按 1/2/3 挑选方案'}
           </span>
         </div>
       )}
 
       {/* 版本工具条：查重率 / 备注、定稿锁定、复制为新草稿、复查标记 */}
-      <VersionToolbar
+      {!rewriteWaiting && <VersionToolbar
         session={session}
         activeSentenceId={activePart?.sentence_id || selectedSentenceId}
         selecting={selecting}
@@ -1185,18 +1256,19 @@ const WordSessionDetailPageContent = () => {
             loadSession(false);
           }
         }}
-      />
+      />}
 
       {/* 选段模式提示条 */}
       {selecting && (
         <div className="flex items-center justify-between gap-3 bg-blue-600 px-4 py-1.5 text-[12px] text-white" role="status">
-          <span>选段模式：在文档中点击标红或标绿的句子，勾选需要重新生成建议的句子（再次点击可取消勾选）。选好后点击上方的“复制并重新生成所选句子”。未勾选的句子会原样保留。</span>
+          <span>{isRewrite ? '点击标色的句子或从列表中勾选。新草稿只改写所选内容，其他句子保持原样。'
+            : '选段模式：在文档中点击标红或标绿的句子，勾选需要重新生成建议的句子（再次点击可取消勾选）。选好后点击上方的“复制并重新生成所选句子”。未勾选的句子会原样保留。'}</span>
           <button type="button" onClick={() => { setSelecting(false); setSelectedIds([]); }}
             className="flex-none rounded-lg bg-blue-700 px-2.5 py-1 font-medium hover:bg-blue-800">退出选段</button>
         </div>
       )}
 
-      {selection && <SelectionMenu selection={selection} locked={isLocked}
+      {selection && <SelectionMenu selection={selection} locked={isLocked} manualOnly={isRewrite}
         onAction={startFragment} onClose={closeMenu} />}
 
       {/* 主工作区：左侧文档视图 + 迷你热力导航轴 + 右侧建议抽屉 */}
@@ -1209,10 +1281,10 @@ const WordSessionDetailPageContent = () => {
             onScroll={closeMenu}
             className="flex-1 h-full overflow-y-auto p-2 sm:p-6 md:p-8 custom-scrollbar relative"
           >
-            {isDocxRendering && (
+            {(isDocxRendering || rewriteWaiting) && (
               <div className="flex flex-col items-center justify-center py-20 text-gray-500">
                 <Loader2 className="w-8 h-8 animate-spin text-ios-blue mb-2" />
-                <p className="text-sm">正在加载高保真 Word 版式与内嵌图片...</p>
+                <p className="text-sm">{rewriteWaiting ? '改写完成后将在这里显示 Word 改稿…' : '正在加载高保真 Word 版式与内嵌图片...'}</p>
               </div>
             )}
             
@@ -1244,7 +1316,7 @@ const WordSessionDetailPageContent = () => {
                         setSelectedParagraphIndex(item.pIndex);
                         setMobileTab('drawer');
                       }}
-                      title={`第 ${idx + 1} 处 [${isApplied ? '已采纳' : '待修改'}]: ${item.sentence.original_text.slice(0, 30)}...`}
+                      title={`第 ${idx + 1} 处 [${isRewrite ? (isApplied ? '已改写' : '已还原') : (isApplied ? '已采纳' : '待修改')}]: ${item.sentence.original_text.slice(0, 30)}...`}
                       className={`w-3 h-3 rounded-full flex items-center justify-center transition-all ${
                         isSelected
                           ? 'scale-125 ring-2 ring-blue-500 ring-offset-1 z-10'
@@ -1253,7 +1325,7 @@ const WordSessionDetailPageContent = () => {
                         isApplied
                           ? 'bg-emerald-500 hover:bg-emerald-600'
                           : item.sentence.manual_target || pendingIds.has(item.sentence.id)
-                          ? 'bg-orange-400 hover:bg-orange-500' : 'bg-rose-400 hover:bg-rose-500'
+                          ? 'bg-orange-400 hover:bg-orange-500' : isRewrite ? 'bg-gray-300 hover:bg-gray-400' : 'bg-rose-400 hover:bg-rose-500'
                       }`}
                     >
                       {isSelected && <div className="w-1 h-1 bg-white rounded-full" />}
@@ -1272,6 +1344,7 @@ const WordSessionDetailPageContent = () => {
         <div className={`w-full md:w-[450px] flex-shrink-0 h-full bg-white/95 backdrop-blur-md border-l border-gray-200/90 flex flex-col shadow-lg z-20 overflow-hidden ${mobileTab === 'drawer' ? 'flex' : 'hidden md:flex'}`}>
           {fragment ? (
             <FragmentPanel key={`${fragment.sequence}-${fragment.index}`} fragment={fragment} sessionId={sessionId}
+              manualOnly={isRewrite}
               shortcutsDisabled={Boolean(selection || showShortcutsModal || showBatchConfirmModal)}
               onPreview={setFragmentPreview} onClose={closeFragment} onNext={() => advanceFragment()}
               onSaved={advanceFragment} onShowDoc={() => setMobileTab('doc')} />
@@ -1289,7 +1362,7 @@ const WordSessionDetailPageContent = () => {
               </button>
               <Sparkles className="w-4 h-4 text-ios-blue" />
               <h3 className="font-semibold text-[14px] sm:text-[15px] text-gray-900">
-                AI 降重建议
+                {isRewrite ? '修改对比' : 'AI 降重建议'}
               </h3>
             </div>
 
@@ -1297,7 +1370,8 @@ const WordSessionDetailPageContent = () => {
             {allModSentences.length > 0 && (
               <div className="flex items-center gap-2 text-[12px] text-gray-500">
                 <span>
-                  {currentModIndex >= 0 ? currentModIndex + 1 : 0} / {allModSentences.length}
+                  {isRewrite && sentence?.review && currentModIndex < 0
+                    ? '仅复核' : `${currentModIndex >= 0 ? currentModIndex + 1 : 0} / ${allModSentences.length}`}
                 </span>
                 <div className="flex items-center bg-gray-200/70 rounded-md p-0.5">
                   <button
@@ -1322,7 +1396,13 @@ const WordSessionDetailPageContent = () => {
           </div>
 
           {/* 面板主体内容 */}
-          <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4 custom-scrollbar">
+          {isRewrite ? (
+            <RewriteComparison key={sentence?.id} session={session} sentence={sentence} readOnlyLayout={readOnlyLayout}
+              diff={computeTokenDiff} editing={isCustomMode} text={customText}
+              onText={setCustomText} onToggle={toggleCustomMode} onSave={handleApply}
+              onRestore={handleRestore} busy={isApplying} onChanged={setSession}
+              onSelectReview={setSelectedSentenceId} onExportReview={() => handleExportWord(true)} />
+          ) : <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4 custom-scrollbar">
             {!selecting && <p className="text-xs leading-relaxed text-gray-500">
               未标红的文字也可以处理。划选正文可{isLocked ? '标记待复查' : '生成建议、标记待复查或手动修改'}。
             </p>}
@@ -1538,10 +1618,10 @@ const WordSessionDetailPageContent = () => {
                 />
               </>
             )}
-          </div>
+          </div>}
 
           {/* 面板底部确认与操作栏 */}
-          {selectedSentenceData && (
+          {!isRewrite && selectedSentenceData && (
             <div className="p-4 border-t border-gray-100 flex-shrink-0 bg-white space-y-2.5">
               {previewText && (
                 <div role="status" className="flex items-center justify-between rounded-lg bg-blue-50 px-3 py-2 text-[12px] text-blue-700">
@@ -1654,13 +1734,14 @@ const WordSessionDetailPageContent = () => {
 
             <div className="space-y-3 text-[13px]">
               <div className="flex items-center justify-between py-1 border-b border-gray-50">
-                <span className="text-gray-600">下一处待优化句</span>
+                <span className="text-gray-600">{isRewrite ? '下一处修改' : '下一处待优化句'}</span>
                 <span className="px-2 py-0.5 bg-gray-100 text-gray-800 rounded font-mono font-bold">J</span>
               </div>
               <div className="flex items-center justify-between py-1 border-b border-gray-50">
-                <span className="text-gray-600">上一处待优化句</span>
+                <span className="text-gray-600">{isRewrite ? '上一处修改' : '上一处待优化句'}</span>
                 <span className="px-2 py-0.5 bg-gray-100 text-gray-800 rounded font-mono font-bold">K</span>
               </div>
+              {!isRewrite && <>
               <div className="flex items-center justify-between py-1 border-b border-gray-50">
                 <span className="text-gray-600">选择方案 1 / 2 / 3</span>
                 <span className="px-2 py-0.5 bg-gray-100 text-gray-800 rounded font-mono font-bold">1 / 2 / 3</span>
@@ -1669,14 +1750,15 @@ const WordSessionDetailPageContent = () => {
                 <span className="text-gray-600">确认采纳 / 切换采纳方案</span>
                 <span className="px-2 py-0.5 bg-gray-100 text-gray-800 rounded font-mono font-bold">Enter</span>
               </div>
+              </>}
               <div className="flex items-center justify-between py-1 border-b border-gray-50">
-                <span className="text-gray-600">还原为采纳前原文</span>
+                <span className="text-gray-600">{isRewrite ? '还原为原文' : '还原为采纳前原文'}</span>
                 <span className="px-2 py-0.5 bg-gray-100 text-gray-800 rounded font-mono font-bold">U</span>
               </div>
-              <div className="flex items-center justify-between py-1 border-b border-gray-50">
+              {!isRewrite && <div className="flex items-center justify-between py-1 border-b border-gray-50">
                 <span className="text-gray-600">重新生成 / 换一批方案</span>
                 <span className="px-2 py-0.5 bg-gray-100 text-gray-800 rounded font-mono font-bold">R</span>
-              </div>
+              </div>}
               <div className="flex items-center justify-between py-1 border-b border-gray-50">
                 <span className="text-gray-600">切换自定义编辑</span>
                 <span className="px-2 py-0.5 bg-gray-100 text-gray-800 rounded font-mono font-bold">C</span>
