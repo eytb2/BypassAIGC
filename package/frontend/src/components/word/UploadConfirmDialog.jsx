@@ -54,7 +54,7 @@ function typeName(type) {
  * - onConfirm({ documentId, parentSessionId, openExisting, sessionId }): 用户做出选择
  * - onCancel(): 用户取消本次上传
  */
-export default function UploadConfirmDialog({ sessionId, precheck, filename, documents = [], busy, onConfirm, onCancel, rewrite, aiReview, aiRewrite }) {
+export default function UploadConfirmDialog({ sessionId, precheck, filename, documents = [], busy, onConfirm, onCancel, rewrite, aiReview, aiRewrite, notesOnly }) {
   const candidates = precheck?.candidates || [];
   const level = candidates.length ? precheck?.suggestion : 'independent';
   const text = LEVEL_TEXT[level];
@@ -165,9 +165,11 @@ export default function UploadConfirmDialog({ sessionId, precheck, filename, doc
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
           {rewrite && <p className="rounded-lg bg-blue-50 px-3 py-2 text-[13px] leading-relaxed text-blue-900">
             {openExistingId ? '仅打开已有版本，不会执行本次知网降重。'
+              : notesOnly ? '将创建一份校对稿。已有版本保持原样。'
               : '知网降重将根据本次上传的文件生成一份改稿，可查看修改对比。已有版本保持原样。'}
             {!openExistingId && aiReview && <span className="mt-1.5 block font-medium">
-              已开启 AI 通读复核。确认后，符合条件的原文、本地改稿和替换清单将发送给配置的主润色模型，可能产生费用。AI 只能撤销已有替换或添加批注。
+              {notesOnly ? '仅加批注，正文保持原样。确认后，符合条件的原文和大纲将发送给主润色模型，可能产生费用。'
+                : '已开启 AI 通读复核。确认后，符合条件的原文、大纲、本地改稿和替换清单将发送给主润色模型，可能产生费用。撤销需有具体依据，替代表达由你确认，批注不改正文。'}
             </span>}
             {!openExistingId && aiRewrite && <span className="mt-1.5 block font-medium">
               已开启 AI 上下文改写。确认后，符合条件的原文、大纲、本地改稿和相关上下文将分批发送给配置的主润色模型，可能产生费用。校验通过的改写会直接写入新版本，请核对语义和数据。改写后检测分数也可能升高。
@@ -356,7 +358,9 @@ export default function UploadConfirmDialog({ sessionId, precheck, filename, doc
               openExistingId ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-ios-blue hover:bg-blue-600'}`}>
             {busy ? <Loader2 className="h-4 w-4 animate-spin" />
               : openExistingId ? <FileText className="h-4 w-4" /> : choice ? <Link2 className="h-4 w-4" /> : <Upload className="h-4 w-4" />}
-            {openExistingId ? '打开已有版本' : rewrite && choice
+            {openExistingId ? '打开已有版本' : notesOnly && choice
+              ? (isIndependent ? '保存并校对' : '关联并校对')
+              : rewrite && choice
               ? (isIndependent ? '保存并改写' : '关联并改写')
               : (isIndependent ? '保存为独立文档' : (choice ? '关联到所选文档' : '请选择'))}
           </button>

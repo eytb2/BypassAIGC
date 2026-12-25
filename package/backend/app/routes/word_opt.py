@@ -117,6 +117,7 @@ async def upload_docx(
     protected_terms: Optional[str] = Form(None),
     ai_review: bool = Form(False),
     ai_rewrite: bool = Form(False),
+    notes_only: bool = Form(False),
     old_assist: bool = Form(False, alias="model_assist"),
     background_tasks: BackgroundTasks = None,
     card_key: Optional[str] = Query(None),
@@ -142,6 +143,8 @@ async def upload_docx(
 
     mode = processing_mode or mode_q or "paper_polish_enhance"
     pending = (precheck or "").strip().lower() in ("1", "true", "yes")
+    if notes_only and (mode != CNKI_REWRITE or not pending or not ai_review or ai_rewrite):
+        raise HTTPException(status_code=400, detail="仅加批注需要在知网降重中选择 AI 通读复核并确认上传")
     if ai_rewrite and (mode != CNKI_REWRITE or not pending or ai_review):
         raise HTTPException(status_code=400, detail="AI 上下文改写仅支持知网降重预检，请单独选择该方式后确认上传")
     valid_modes = ['paper_polish', 'paper_enhance', 'paper_polish_enhance', 'emotion_polish', CNKI_REWRITE]
@@ -159,7 +162,7 @@ async def upload_docx(
         # sending all eligible text to a model for document review.
         if old_assist:
             raise HTTPException(status_code=400, detail="模型补充已停用，请刷新页面后重新选择是否开启 AI 通读复核")
-        options = dict(protected_terms=terms, ai_review=ai_review, ai_rewrite=ai_rewrite)
+        options = dict(protected_terms=terms, ai_review=ai_review, ai_rewrite=ai_rewrite, notes_only=notes_only)
 
     if not owner_key_of(user):
         raise HTTPException(status_code=403, detail="账号身份信息不完整，无法登记新文档")
@@ -445,7 +448,7 @@ async def export_word(session_and_user: tuple = Depends(get_user_word_session), 
         raise HTTPException(status_code=500, detail=f"生成 Word 导出失败: {str(e)}")
 
     filename = session.get("filename", "document.docx")
-    prefix = "[复核批注]" if include_review else "[已降重]"
+    prefix = "[复核批注]" if include_review else ("[校对稿]" if session.get("notes_only") else "[已降重]")
     encoded_filename = quote(f"{prefix}_{filename}")
 
     return Response(

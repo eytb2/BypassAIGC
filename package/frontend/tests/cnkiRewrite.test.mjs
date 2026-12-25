@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { hasReview, matchesRewriteMethod, rewriteMethods, rewriteChunks, CNKI_REWRITE, reviewEntries, reviewMarkdown, rewriteMode } from '../src/components/word/cnkiRewrite.mjs';
+import { coverageMarkdown, hasReview, matchesRewriteMethod, rewriteCoverage, rewriteMethods, rewriteChunks, CNKI_REWRITE, reviewEntries, reviewMarkdown, rewriteMode } from '../src/components/word/cnkiRewrite.mjs';
 
 const rewrite = {
   before: '📚历经三轮测试。历经四轮讨论。',
@@ -83,6 +83,57 @@ test('one-upload method must match the new server flags before confirmation', ()
   }
   assert.equal(hasReview(context), true);
   assert.equal(hasReview(local), false);
+  const notes = { ...reviewed, notes_only: true };
+  assert.equal(matchesRewriteMethod('notes', notes), true);
+  assert.equal(matchesRewriteMethod('review', notes), false);
+  assert.equal(matchesRewriteMethod('notes', reviewed), false);
+  assert.equal(matchesRewriteMethod('notes', { ...notes, ai_rewrite: true }), false);
+  assert.equal(matchesRewriteMethod('notes', { ...notes, ai_review: false }), false);
+});
+
+test('coverage distinguishes untouched paragraphs, individual sentences and skips without counting exclusions', () => {
+  const checked = { original_text: '记录。', current_text: '记录。', rewrite_scope: 'checked' };
+  const session = { processing_mode: CNKI_REWRITE, scope_recorded: 'full', paragraphs: [
+    { index: 0, sentences: [{ ...checked, id: 'a' }, { ...checked, id: 'b' }] },
+    { index: 1, sentences: [{ ...checked, id: 'c', current_text: '观察。' }, { ...checked, id: 'd' }] },
+    { index: 2, sentences: [{ ...checked, id: 'e', rewrite_scope: 'unsafe' }] },
+    { index: 3, sentences: [{ id: 'f', current_text: '图1' }] },
+  ] };
+  const result = rewriteCoverage(session);
+  assert.deepEqual([result.total, result.changed, result.whole.length, result.partial.length, result.skipped.length],
+    [4, 1, 1, 1, 1]);
+  assert.deepEqual(result.whole[0].entries.map(x => x.sentence.id), ['a', 'b']);
+  assert.equal(result.partial[0].sentence.id, 'd');
+  assert.equal(result.skipped[0].sentence.id, 'e');
+  assert.match(coverageMarkdown(session), /整段未改涉及第 1 段/);
+  assert.match(coverageMarkdown(session), /跳过涉及第 3 段/);
+  assert.equal(coverageMarkdown({ ...session, notes_only: true }), '');
+  session.paragraphs[1].sentences[0].current_text = '记录。';
+  assert.equal(rewriteCoverage(session).whole.length, 2);
+  assert.equal(rewriteCoverage({ ...session, scope_recorded: null }), null);
+});
+
+test('a fork compares only selected text against its parent and counts restores as changes', () => {
+  const s = { id: 'selected', original_text: '甲。', scope_before: '乙。', current_text: '乙。', rewrite_scope: 'checked' };
+  const data = { processing_mode: CNKI_REWRITE, scope_recorded: 'partial',
+    paragraphs: [{ index: 2, sentences: [s, { id: 'other', current_text: '丙。' }] }] };
+  const result = rewriteCoverage(data);
+  assert.deepEqual([result.total, result.changed, result.whole.length, result.partial[0].paragraph], [1, 0, 0, 3]);
+  s.current_text = '甲。';
+  assert.equal(rewriteCoverage(data).changed, 1);
+});
+
+test('alternative and evidence remain distinct from the current revision', () => {
+  const sentence = { id: 'p0_s0', current_text: '分析记录。', review: {
+    text: '分析记录。', reverted: [{ id: 1, before: '分析', after: '删除', reason: '删除改变了研究操作。' }],
+    alternative: { text: '研究记录。' },
+  } };
+  const data = { processing_mode: CNKI_REWRITE, ai_review: true, paragraphs: [{ index: 0, sentences: [sentence] }] };
+  assert.match(reviewMarkdown(data), /删除改变了研究操作。/);
+  assert.match(reviewMarkdown(data), /替代表达　研究记录。/);
+  assert.equal(sentence.current_text, '分析记录。');
+  sentence.current_text = '研究记录。';
+  assert.equal(reviewEntries(data)[0].stale, true);
 });
 
 test('context decisions keep review anchors and delete-only edits in the comparison', () => {

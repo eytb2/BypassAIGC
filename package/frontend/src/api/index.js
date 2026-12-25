@@ -280,6 +280,7 @@ export const wordOptAPI = {
     }
     if (options.protectedTerms?.trim()) formData.append('protected_terms', options.protectedTerms);
     if (options.aiReview) formData.append('ai_review', '1');
+    if (options.notesOnly) formData.append('notes_only', '1');
     if (options.aiRewrite) formData.append('ai_rewrite', '1');
     const effectiveKey = cardKey || localStorage.getItem('cardKey');
     if (effectiveKey) {

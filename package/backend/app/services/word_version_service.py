@@ -190,6 +190,7 @@ def fork_session(session_id: str, user_id: int, *, scope: str = "full",
             draft.pop("model_assist", None)
             draft["ai_review"] = False
             draft["ai_rewrite"] = False
+            draft["notes_only"] = False
             selected = None if scope == "full" else marked if scope == "review" else chosen
             count = revision.prepare(draft, selected)
             draft.update(status="processing" if count else "completed", progress=10.0 if count else 100.0,

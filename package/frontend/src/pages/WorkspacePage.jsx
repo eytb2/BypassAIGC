@@ -259,7 +259,8 @@ const WorkspacePage = () => {
   const [useRewrite, setUseRewrite] = useState(false);
   const [protectedTerms, setProtectedTerms] = useState('');
   const [rewriteMethod, setRewriteMethod] = useState('local');
-  const aiReview = rewriteMethod === 'review';
+  const notesOnly = rewriteMethod === 'notes';
+  const aiReview = rewriteMethod === 'review' || notesOnly;
   const aiRewrite = rewriteMethod === 'context';
   const wordMode = useRewrite ? CNKI_REWRITE : processingMode;
   const activeMode = taskTab === 'word' ? wordMode : processingMode;
@@ -367,7 +368,7 @@ const WorkspacePage = () => {
       toast.loading('正在解析 Word 文档并比较已有版本...', { id: 'word-upload' });
       // 预检上传：只解析并在本人范围内与已有版本比较，不调用模型，也不登记文档。
       const res = await wordOptAPI.uploadDocx(file, wordMode, null, {
-        precheck: true, ...(useRewrite ? { protectedTerms, aiReview, ...(aiRewrite && { aiRewrite }) } : {}),
+        precheck: true, ...(useRewrite ? { protectedTerms, aiReview, notesOnly, ...(aiRewrite && { aiRewrite }) } : {}),
       });
       toast.dismiss('word-upload');
       if (res.data?.precheck) {
@@ -377,7 +378,7 @@ const WorkspacePage = () => {
           return;
         }
         setPrecheck({ sessionId: res.data.session_id, filename: res.data.filename,
-          result: res.data.precheck, rewrite: useRewrite, aiReview, aiRewrite });
+          result: res.data.precheck, rewrite: useRewrite, aiReview, aiRewrite, notesOnly });
       } else {
         // 旧版后端不支持预检：保持原有流程。
         setActiveWordSession(res.data.session_id);
@@ -426,7 +427,7 @@ const WorkspacePage = () => {
         navigate(`/word-session/${existingSessionId}`);
         return;
       }
-      toast.loading(current.rewrite ? '正在保存并生成改稿…' : '正在保存并开始生成建议...', { id: 'word-link' });
+      toast.loading(current.notesOnly ? '正在保存并校对…' : current.rewrite ? '正在保存并生成改稿…' : '正在保存并开始生成建议...', { id: 'word-link' });
       await wordDocsAPI.confirmLink(sessionId, documentId, parentSessionId);
       precheckRef.current = null;
       setPrecheck(null);
@@ -741,7 +742,8 @@ const WorkspacePage = () => {
                     {activeMode === 'paper_enhance' && '直接进行原创性增强，跳过润色阶段，适合已经润色过的文本。'}
                     {activeMode === 'paper_polish_enhance' && '先进行论文润色，然后自动进行原创性增强，两阶段处理。'}
                     {activeMode === 'emotion_polish' && '专为感情文章设计，生成更自然、更具人性化的表达。'}
-                    {activeMode === CNKI_REWRITE && '确认上传后自动生成一份改稿，可逐句对比、还原和导出。此模式不连接知网，也不预测检测结果。'}
+                    {activeMode === CNKI_REWRITE && (notesOnly ? '仅校对本次上传的文字，保留原文，可另行导出带批注的 Word。'
+                      : '确认上传后自动生成一份改稿，可逐句对比、还原和导出。此模式不连接知网，也不预测检测结果。')}
                   </p>
                 </div>
               </div>
@@ -854,16 +856,23 @@ const WorkspacePage = () => {
                             <label key={method.id} className="flex items-center gap-1.5 cursor-pointer">
                               <input type="radio" name="rewriteMethod" value={method.id}
                                 aria-label={method.id === 'local' ? method.name : '仅本次开启 ' + method.name}
-                                checked={rewriteMethod === method.id} onChange={() => setRewriteMethod(method.id)} />
+                                checked={method.id === 'review' ? aiReview : rewriteMethod === method.id}
+                                onChange={() => setRewriteMethod(method.id)} />
                               {method.name}
                             </label>
                           ))}
                         </div>
                         <p aria-live="polite" className="mt-2 text-xs leading-relaxed text-gray-600">
-                          {rewriteMethods.find(method => method.id === rewriteMethod).description}
+                          {notesOnly ? '保留上传稿正文，跳过本地替换。复核结果可导出为 Word 批注。'
+                            : rewriteMethods.find(method => method.id === rewriteMethod).description}
                         </p>
+                        {aiReview && <label className="mt-2 flex cursor-pointer items-center gap-2 font-medium">
+                          <input type="checkbox" checked={notesOnly}
+                            onChange={event => setRewriteMethod(event.target.checked ? 'notes' : 'review')} />
+                          仅加批注，不改写正文
+                        </label>}
                         {(aiReview || aiRewrite) && <p className="mt-1 text-xs leading-relaxed text-amber-800">
-                          确认后，符合条件的原文、大纲、本地改稿和{aiRewrite ? '相关上下文' : '替换清单'}会分批发送给配置的主润色模型，可能产生费用。文中的保护词也会随正文发送。
+                          确认后，符合条件的原文和大纲{!notesOnly && (aiRewrite ? '、本地改稿与相关上下文' : '、本地改稿与替换清单')}会分批发送给配置的主润色模型，可能产生费用。文中的保护词也会随正文发送。
                         </p>}
                       </fieldset>
                       <details className="mt-3 border-t border-gray-100 pt-2">
@@ -907,7 +916,8 @@ const WorkspacePage = () => {
                       {isUploadingWord ? '正在解析 Word 文档中...' : '上传 Word 文档 (.docx)'}
                     </h3>
                     <p className="text-[13px] text-gray-500 max-w-md mx-auto leading-relaxed mb-6">
-                      {useRewrite ? '逐段处理中文正文，原始文件保留。自动改写的内容会标绿，点击即可对照原文。'
+                      {useRewrite && notesOnly ? '逐段检查中文正文，有疑点的句子会显示琥珀色下划线。'
+                        : useRewrite ? '逐段处理中文正文，原始文件保留。自动改写的内容会标绿，点击即可对照原文。'
                         : '完整还原论文排版格式，智能标红待修改的高危/模板语句。点击红句即可查看 3 条高质量学术改写建议并一键替换确认，最终可直接导出修改后的 Word 文档。'}
                     </p>
                     <button
@@ -1087,7 +1097,8 @@ const WorkspacePage = () => {
                     <div className="flex justify-between text-[13px] mb-2 font-medium">
                       <span className="text-ios-gray">
                         当前阶段: <span className="text-black">
-                          {currentActiveWordSessionData.processing_mode === CNKI_REWRITE
+                          {currentActiveWordSessionData.notes_only ? '正在校对并添加批注…'
+                            : currentActiveWordSessionData.processing_mode === CNKI_REWRITE
                             ? '正在逐段改写并记录修改对比…'
                             : currentActiveWordSessionData.current_stage === 'scanning'
                             ? '正在扫描文档版式与AIGC高危句段...'
@@ -1283,6 +1294,7 @@ const WorkspacePage = () => {
           precheck={precheck.result}
           rewrite={precheck.rewrite}
           aiReview={precheck.aiReview}
+          notesOnly={precheck.notesOnly}
           aiRewrite={precheck.aiRewrite}
           filename={precheck.filename}
           documents={precheckDocuments}

@@ -5,6 +5,7 @@ import { wordDocsAPI } from '../../api';
 
 const METHOD_LABELS = {
   cnki_rewrite: '知网降重 · 自动改写',
+  review_alternative: '确认替代表达',
   adopt: '采纳建议',
   manual: '手动修改',
   restore: '恢复原文',

@@ -1,7 +1,65 @@
 import React from 'react';
 import { CheckCircle, FileText, Pencil, Undo2 } from 'lucide-react';
 import SentenceHistoryPanel from './SentenceHistoryPanel';
-import { hasReview, reviewEntries, rewriteChunks } from './cnkiRewrite.mjs';
+import { hasReview, reviewEntries, rewriteChunks, rewriteCoverage } from './cnkiRewrite.mjs';
+
+function Coverage({ session, busy, onSelect }) {
+  const data = React.useMemo(() => rewriteCoverage(session), [session]);
+  const [view, setView] = React.useState('');
+  const [limit, setLimit] = React.useState(30);
+  if (!data || session.notes_only || (!data.total && !data.skipped.length)) return null;
+  const partial = session.scope_recorded === 'partial';
+  const filters = [
+    ['whole', '整段未改', data.whole, '段'],
+    ['partial', partial ? '范围内未改' : '其余未改句', data.partial, '句'],
+    ['skipped', '跳过', data.skipped, '句'],
+  ].filter(([, , items]) => items.length);
+  const active = filters.find(([id]) => id === view);
+  const select = ({ sentence, paragraph }) => (
+    <button type="button" key={sentence.id} disabled={busy}
+      onClick={() => { onSelect(sentence.id); setView(''); }}
+      className="block w-full truncate rounded px-2 py-1.5 text-left hover:bg-blue-100 disabled:opacity-50">
+      <span className="mr-2 font-semibold">第 {paragraph} 段</span>
+      {sentence.rewrite_scope === 'unsafe' && '格式或字符异常 · '}
+      {sentence.rewrite_scope === 'concurrent' && '已由作者编辑 · '}
+      {sentence.current_text}
+    </button>
+  );
+  return (
+    <div className="mt-2 border-t border-blue-200/70 pt-2">
+      <p className="flex items-center justify-between gap-2 font-medium">
+        <span>{partial ? '本次选定范围' : '全文修改覆盖'}</span>
+        <span className="tabular-nums">已改 {data.changed} / {data.total} 句段</span>
+      </p>
+      <div className="my-1.5 h-1.5 overflow-hidden rounded-full bg-blue-100" aria-hidden="true">
+        <div className="h-full rounded-full bg-ios-blue" style={{ width: (100 * data.changed / (data.total || 1)) + '%' }} />
+      </div>
+      <p>按当前文字与本次输入对比，含标题。只反映修改范围，不代表检测分数。</p>
+      {session.scope_recorded === 'legacy' && <p>按旧版原文重建范围，未记录逐句检查状态。</p>}
+      {filters.length > 0 && <div className="mt-2 flex flex-wrap gap-1">
+        {filters.map(([id, name, items, unit]) => (
+          <button key={id} type="button" aria-pressed={active?.[0] === id}
+            className="rounded-md border border-blue-200 bg-white px-2 py-1 font-medium aria-pressed:bg-blue-700 aria-pressed:text-white"
+            onClick={() => { setView(view === id ? '' : id); setLimit(30); }}>
+            {name} {items.length} {unit}
+          </button>
+        ))}
+      </div>}
+      {active && <div className="mt-1 max-h-44 overflow-y-auto rounded-lg bg-white/80">
+        {active[2].slice(0, limit).map(entry => entry.count > 1 ? (
+          <details key={entry.sentence.id}>
+            <summary className="cursor-pointer truncate px-2 py-1.5 font-medium">
+              第 {entry.paragraph} 段 · {entry.count} 句　{entry.sentence.current_text}
+            </summary>
+            <div className="ml-2 border-l border-blue-200">{entry.entries.map(select)}</div>
+          </details>
+        ) : select(entry))}
+        {active[2].length > limit && <button type="button" className="w-full p-1.5 font-medium"
+          onClick={() => setLimit(n => n + 30)}>加载更多</button>}
+      </div>}
+    </div>
+  );
+}
 
 function ReviewSummary({ session, busy, onSelect, onExport }) {
   const entries = React.useMemo(() => reviewEntries(session), [session]);
@@ -9,6 +67,7 @@ function ReviewSummary({ session, busy, onSelect, onExport }) {
   const total = session.total_to_process || 0;
   const reviewed = stats.reviewed || 0;
   const live = entries.filter(entry => !entry.stale).length;
+  const pending = entries.filter(({ sentence: s, stale }) => !stale && s.review.alternative);
   return (
     <section className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/60 p-3 text-amber-950">
       {session.ai_rewrite ? (
@@ -22,10 +81,25 @@ function ReviewSummary({ session, busy, onSelect, onExport }) {
         </>
       ) : (
         <>
-          <h4 className="font-semibold">AI 通读复核 · 已复核 {reviewed} / {total} 句段</h4>
-          <p>本地拟替换 {(stats.edits || 0) + (stats.reverted || 0)} 处，撤销 {stats.reverted || 0} 处，保留 {stats.edits || 0} 处。另有 {stats.notes || 0} 条批注。</p>
+          <h4 className="font-semibold">{session.notes_only ? '仅加批注' : 'AI 通读复核'} · 已复核 {reviewed} / {total} 句段</h4>
+          {session.notes_only ? <p>已添加 {stats.notes || 0} 条批注，复核未修改正文。</p>
+            : <p>本地拟替换 {(stats.edits || 0) + (stats.reverted || 0)} 处，撤销 {stats.reverted || 0} 处，保留 {stats.edits || 0} 处。另有 {stats.notes || 0} 条批注。</p>}
+          {stats.ignored_vetoes > 0 && <p>未采纳 {stats.ignored_vetoes} 个缺少可核实依据的回退请求。</p>}
+          {pending.length === 1 && <button type="button" disabled={busy}
+            className="rounded-md border border-amber-300 bg-white px-2 py-1 font-medium"
+            onClick={() => onSelect(pending[0].sentence.id)}>查看待确认的替代表达（{pending.length} 句）</button>}
+          {pending.length > 1 && <details>
+            <summary className="cursor-pointer font-medium">查看待确认的替代表达（{pending.length} 句）</summary>
+            <div className="mt-1 max-h-40 overflow-auto">
+              {pending.map(({ sentence: s, paragraph }) => <button key={s.id} type="button" disabled={busy}
+                onClick={() => onSelect(s.id)}
+                className="block w-full truncate rounded px-2 py-1.5 text-left hover:bg-amber-100 disabled:opacity-50">
+                第 {paragraph} 段　{s.review.alternative.text}
+              </button>)}
+            </div>
+          </details>}
           {reviewed < total && <p role="alert" className="text-amber-800">
-            {stats.model_failed > 0 && `${stats.model_failed} 批复核失败。`}未完成复核的句段保留本地处理结果。
+            {stats.model_failed > 0 && `${stats.model_failed} 批复核失败。`}{session.notes_only ? '未复核的句段保持原样。' : '未完成复核的句段保留本地处理结果。'}
           </p>}
         </>
       )}
@@ -36,7 +110,7 @@ function ReviewSummary({ session, busy, onSelect, onExport }) {
             {entries.map(({ sentence: s, paragraph, stale }) => (
               <button type="button" key={s.id} onClick={() => onSelect(s.id)} disabled={busy}
                 className="block w-full rounded px-1.5 py-2 text-left hover:bg-amber-100 disabled:opacity-50">
-                <span className="block font-medium">第 {paragraph} 段 · {s.review.note ? '批注' : '撤销替换'}{stale && ' · 旧稿'}</span>
+                <span className="block font-medium">第 {paragraph} 段 · {s.review.note ? '批注' : '撤销替换'}{!stale && s.review.alternative && ' · 有待确认表达'}{stale && ' · 旧稿'}</span>
                 <span className="block truncate">{s.review.note || s.review.text}</span>
               </button>
             ))}
@@ -52,14 +126,25 @@ function ReviewSummary({ session, busy, onSelect, onExport }) {
   );
 }
 
-function SentenceReview({ sentence }) {
-  const { text, note, reverted } = sentence.review;
+function SentenceReview({ sentence, disabled, onUse }) {
+  const { text, note, reverted, alternative } = sentence.review;
+  const stale = text !== sentence.current_text;
   return (
     <aside className="space-y-1 break-words rounded-xl bg-amber-50 p-3 text-sm leading-6 text-amber-950">
       <h4 className="text-xs font-semibold">本句复核记录</h4>
       {text !== sentence.current_text && <p className="text-xs">正文已变动，以下记录对应旧稿。复核时的文字为“{text}”。</p>}
-      {reverted.map(edit => <p key={edit.id}>已撤销“{edit.before} → {edit.after}”这处替换。</p>)}
+      {(reverted || []).map(edit => <div key={edit.id}>
+        <p>已撤销“{edit.before} → {edit.after}”这处替换。{edit.reason}</p>
+        {edit.evidence && <p className="text-xs leading-5 text-amber-800">撤销前的文字　{edit.evidence}</p>}
+      </div>)}
       {note && <p>批注　{note}</p>}
+      {alternative && !stale && <div className="mt-2 rounded-lg border border-amber-200 bg-white p-2.5">
+        <h5 className="font-medium">替代表达 · 未保存</h5>
+        <p className="whitespace-pre-wrap">{alternative.text}</p>
+        <button type="button" onClick={() => onUse(alternative.text)} disabled={disabled}
+          className="mt-2 rounded-md bg-amber-800 px-2.5 py-1 text-xs text-white disabled:opacity-40">载入编辑框</button>
+        <p className="mt-1 text-xs">核对后点击“保存修改”才会写入正文。</p>
+      </div>}
     </aside>
   );
 }
@@ -76,9 +161,10 @@ function Summary({ session, busy, onSelect, onExport }) {
     <div className="space-y-2 text-xs leading-relaxed">
       <div className="rounded-xl bg-blue-50 p-3 text-blue-900">
         <p className="flex items-center gap-1.5 font-semibold">
-          <CheckCircle size={15} />本次自动改写 {stats.changed || 0} 句，共 {stats.edits || 0} 处
+          <CheckCircle size={15} />{session.notes_only ? '本次仅做校对' : `本次自动改写 ${stats.changed || 0} 句，共 ${stats.edits || 0} 处`}
         </p>
         <p className="mt-1">{session.need_mod_count > 0 && '点击标绿的句子或按 J / K 翻阅。'}{hasReview(session) && (stats.notes || stats.reverted) > 0 && '琥珀色下划线表示有复核记录。'}划选正文可{session.locked ? '标记待复查' : '手动修改或标记待复查'}。</p>
+        <Coverage session={session} busy={busy} onSelect={onSelect} />
       </div>
       {hasReview(session) && <ReviewSummary session={session} busy={busy} onSelect={onSelect} onExport={onExport} />}
       {stats.edition_conflicts?.map(title => (
@@ -131,7 +217,8 @@ export default function RewriteComparison({ session, sentence, readOnlyLayout, d
         </div>
       ) : (
         <>
-          {hasReview(session) && sentence.review && <SentenceReview sentence={sentence} />}
+          {hasReview(session) && sentence.review && <SentenceReview sentence={sentence}
+            disabled={disabled || editing} onUse={value => { onToggle(); onText(value); }} />}
           {sentence.original_text !== sentence.current_text ? (
             <>
               {session.ai_rewrite && exact && <p className="text-xs font-medium text-gray-600">

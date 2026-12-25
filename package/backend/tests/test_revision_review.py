@@ -31,8 +31,10 @@ class ReviewContract(unittest.TestCase):
     def test_strict_ids_and_schema(self):
         note = {"sentence_id": "p4_s0", "note": " 请核实两次统计的分母。 "}
         good = {"revert": [3], "notes": [note]}
-        self.assertEqual(review.parse_response(json.dumps(good), self.batch),
-                         ({3}, {"p4_s0": "请核实两次统计的分母。"}))
+        result = review.parse_response(json.dumps(good), self.batch)
+        self.assertEqual(result.notes, {"p4_s0": "请核实两次统计的分母。"})
+        self.assertEqual(result.ignored, {"p3_s0": 1})
+        self.assertFalse(result.reverted)
         invalid = [None, [], {}, {"revert": []}, {**good, "body": "重写的全文"},
                    {**good, "notes": [note, note]}, {**good, "notes": None},
                    {**good, "notes": [{**note, "sentence_id": "p9_s0"}]},
@@ -55,7 +57,7 @@ class ReviewContract(unittest.TestCase):
         rows = [sentence(i) for i in range(1, review.MAX_NOTES + 2)]
         notes = [{"sentence_id": row.sentence_id, "note": "请核实。"} for row in rows]
         result = review.parse_response(json.dumps({"revert": [], "notes": notes[:-1]}), rows)
-        self.assertEqual(len(result[1]), review.MAX_NOTES)
+        self.assertEqual(len(result.notes), review.MAX_NOTES)
         with self.assertRaises(ValueError):
             review.parse_response(json.dumps({"revert": [], "notes": notes}), rows)
 
@@ -82,6 +84,50 @@ class ReviewContract(unittest.TestCase):
         self.assertFalse(_safe_subset(p, [row], {2}, ["丙乙"]))
         self.assertTrue(_safe_subset(p, [row], {1}, ["丙乙"]))
 
+    def test_only_evidence_at_the_changed_occurrence_can_veto(self):
+        source = "先删除草稿，再分析数据。"
+        row = review.SentencePlan("p1_s0", source, {
+            1: Edit(0, 1, "先", "首先要", "步骤"),
+            2: Edit(7, 9, "分析", "删除", "模拟语义错误"),
+        })
+        decision = {"id": 2, "kind": "meaning", "evidence": "再删除数据",
+                    "reason": "删除改变了分析数据这一操作。", "alternative": "研究"}
+
+        def parse(**changes):
+            return review.parse_response(json.dumps({"revert": [{**decision, **changes}], "notes": []}), [row])
+
+        self.assertEqual(parse().reverted[2]["alternative"], "研究")
+        for bad in ({"evidence": "删除草稿"}, {"evidence": "删除"}, {"evidence": "删去数据"},
+                    {"reason": "删除改变了原意。"}, {"kind": "style"}, {"kind": []},
+                    {"reason": "删除改变了文风，原词更贴切。"},
+                    {"reason": "改变了分析这一步。"}, {"reason": "删除语感不好，建议沿用原词。"},
+                    {"kind": "grammar", "reason": "删除和数据搭配更自然。"}):
+            with self.subTest(bad=bad):
+                result = parse(**bad)
+                self.assertFalse(result.reverted)
+                self.assertEqual(result.ignored, {"p1_s0": 1})
+        for invalid in ("删除", "分析", "研究。", "AI", "替换\n整句", "新增20人", "长" * 11, ["整理"]):
+            self.assertNotIn("alternative", parse(alternative=invalid).reverted[2])
+
+    def test_punctuation_alone_is_not_context(self):
+        row = review.SentencePlan("p0_s0", "反复分析。", {1: Edit(2, 4, "分析", "删除", "模拟错误")})
+        result = review.parse_response(json.dumps({"revert": [
+            {"id": 1, "kind": "meaning", "evidence": "删除。", "reason": "删除改变了分析样本这一操作。"}
+        ], "notes": []}), [row])
+        self.assertFalse(result.reverted)
+        self.assertEqual(result.ignored, {"p0_s0": 1})
+
+    def test_specific_fact_error_is_kept_with_a_separate_note(self):
+        row = review.SentencePlan("p1_s0", "人数增加到十人。", {
+            1: Edit(2, 4, "增加", "减少", "模拟方向错误")})
+        result = review.parse_response(json.dumps({
+            "revert": [{"id": 1, "kind": "fact", "evidence": "人数减少到十人",
+                        "reason": "减少颠倒了人数的增长方向。"}],
+            "notes": [{"sentence_id": "p1_s0", "note": "请另核对统计日期。"}]
+        }), [row])
+        self.assertEqual(result.reverted[1]["kind"], "fact")
+        self.assertEqual(result.notes["p1_s0"], "请另核对统计日期。")
+
 
 class ReviewTransport(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_and_cross_batch_ids_are_isolated(self):
@@ -94,7 +140,8 @@ class ReviewTransport(unittest.IsolatedAsyncioTestCase):
             result = await review.review(plans(sentence(1), sentence(2), sentence(3)), check)
         self.assertEqual(result.checked, {"p3_s0"})
         self.assertEqual(result.failed_batches, 2)
-        self.assertEqual(result.reverted, {3})
+        self.assertFalse(result.reverted)
+        self.assertEqual(result.ignored, {"p3_s0": 1})
         self.assertEqual(result.notes, {"p3_s0": "请核实。"})
         self.assertEqual([c.args[0] for c in check.await_args_list], [0, 1, 2])
         self.assertTrue(all(c.kwargs["primary_only"] for c in send.await_args_list))

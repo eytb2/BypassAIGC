@@ -8,6 +8,7 @@ from datetime import datetime
 
 from app.services.paragraph_revision import HAN, apply_edits, revise
 from app.services.revision_context import ContextReview, rewrite
+from app.services.revision_guard import validate_paragraph
 from app.services.revision_review import SentencePlan, review
 from app.services.word_locks import session_lock
 
@@ -21,22 +22,43 @@ BOOK = re.compile(EDITION + r"\s*《([^》\n]{1,60})》")
 BOOK_FIRST = re.compile(r"《([^》\n]{1,60})》(?:系|是|属于|选自|出自|为)[^，。；\n]{0,15}?" + EDITION)
 
 
-def prepare(session, selected=None):
-    """Mark the scan scope, not suspected AI text. All choices stay empty."""
-    session["regenerate_mode"] = "explicit"
-    stats = {"changed": 0, "edits": 0, "excluded": 0, "unsafe": 0,
-             "model_failed": 0, "reviewed": 0, "reverted": 0, "notes": 0, "concurrent": 0}
-    total = 0
+def _scope(paragraphs, *, original=False):
     references = False
-    editions = {}
-    for p in session["paragraphs"]:
-        text = "".join(s["current_text"] for s in p["sentences"]).strip()
+    for p in paragraphs:
+        field = "original_text" if original else "current_text"
+        text = "".join(s[field] for s in p["sentences"]).strip()
         compact = re.sub(r"\s+", "", text)
         if REFERENCES.fullmatch(compact):
             references = True
         elif END_REFERENCES.match(compact):
             references = False
         excluded = references or p.get("complex_content") or SKIP_STYLE.match(p["style"]) or SKIP_TEXT.match(text)
+        yield p, text, bool(excluded)
+
+
+def describe_legacy_scope(session):
+    """Old whole-document runs have no scope markers. Don't guess partial scopes."""
+    if (session.get("processing_mode") != MODE or session.get("status") != "completed"
+            or session.get("scope_recorded") or session.get("forked_from") or session.get("imported_from")):
+        return
+    included = [s for p, _, excluded in _scope(session["paragraphs"], original=True)
+                if not excluded for s in p["sentences"] if HAN.search(s["original_text"])]
+    if len(included) == session.get("total_to_process"):
+        for s in included:
+            s["rewrite_scope"] = "legacy"
+        session["scope_recorded"] = "legacy"
+
+
+def prepare(session, selected=None):
+    """Mark the scan scope, not suspected AI text. All choices stay empty."""
+    session["regenerate_mode"] = "explicit"
+    stats = {"changed": 0, "edits": 0, "excluded": 0, "unsafe": 0,
+             "model_failed": 0, "reviewed": 0, "reverted": 0, "notes": 0, "concurrent": 0,
+             "ignored_vetoes": 0, "alternatives": 0}
+    total = 0
+    editions = {}
+    session["scope_recorded"] = "full" if selected is None else "partial"
+    for p, text, excluded in _scope(session["paragraphs"]):
         if text and excluded:
             stats["excluded"] += 1
         if not excluded:
@@ -48,6 +70,8 @@ def prepare(session, selected=None):
             # Do not copy the parent version's automatic revision history into this draft.
             s.pop("rewrite", None)
             s.pop("review", None)
+            s.pop("rewrite_scope", None)
+            s.pop("scope_before", None)
             s.pop("regenerate", None)
             s.pop("manual_skipped", None)
             s.update(suggestions=[], selected_suggestion_id=None, reason=None,
@@ -55,6 +79,9 @@ def prepare(session, selected=None):
             if (not excluded and (selected is None or s["id"] in selected)
                     and HAN.search(s["current_text"])):
                 s["regenerate"] = True
+                s["rewrite_scope"] = "pending"
+                if s["current_text"] != s["original_text"]:
+                    s["scope_before"] = s["current_text"]
                 total += 1
     stats["edition_conflicts"] = [f"{grade}《{title}》" for (grade, title), values in editions.items()
                                   if len(values) > 1][:10]
@@ -63,7 +90,7 @@ def prepare(session, selected=None):
     return total
 
 
-def _local_plan(paragraphs, protected):
+def _local_plan(paragraphs, protected, *, notes_only=False):
     """Number eligible rule edits in source order before any model request."""
     plans, number = [], 0
     for p in paragraphs:
@@ -71,7 +98,7 @@ def _local_plan(paragraphs, protected):
             continue
         context = "".join(s["current_text"] for s in p["sentences"])
         try:
-            _, edits = revise(context, protected=protected, word_layout=True)
+            edits = [] if notes_only else revise(context, protected=protected, word_layout=True)[1]
         except ValueError:
             plans.append((p, None))
             continue
@@ -115,6 +142,30 @@ def _safe_subset(paragraph, rows, reverted, protected):
     return checked == kept
 
 
+def _alternative(paragraph, sentence, row, reverted, protected):
+    """Propose only substitutions at vetoed positions, relative to the committed text."""
+    changes, delta = [], 0
+    for key, edit in row.edits.items():
+        if key not in reverted:
+            delta += len(edit.after) - len(edit.before)
+        elif alt := reverted[key].get("alternative"):
+            changes.append(replace(edit, start=edit.start + delta, end=edit.end + delta, after=alt))
+    if not changes:
+        return None
+    text = sentence["current_text"]
+    try:
+        candidate = apply_edits(text, changes)
+        if candidate == text or candidate == sentence["original_text"]:
+            return None
+        # Check the final paragraph as well, including protected terms across sentence boundaries.
+        validate_paragraph(paragraph, [SentencePlan(sentence["id"], text, {})],
+                           {sentence["id"]: candidate}, protected)
+    except ValueError:
+        return None
+    return {"text": candidate, "steps": [
+        {"start": e.start, "text": e.before, "replacement": e.after} for e in reversed(changes)]}
+
+
 def _publish_sentence(s, changes, at, origin="local"):
     before = s["current_text"]
     after = apply_edits(before, changes)
@@ -155,12 +206,15 @@ def _commit(sid, plans, stats, result):
             stats.update(ai_changed=0, local_changed=0, rejected=0, skipped=len(result.skipped))
         for source, rows in plans:
             p = session["paragraphs"][source["index"]]
+            state = "checked"
             # Do not publish even a note from a stale paragraph snapshot.
             if p["sentences"] != source["sentences"]:
                 stats["concurrent"] += 1
+                state = "concurrent"
                 rows = []
             elif rows is None:
                 stats["unsafe"] += 1
+                state = "unsafe"
                 rows = []
             rejected = context and bool(rows) and source["id"] in result.rejected
             if rejected:
@@ -169,12 +223,13 @@ def _commit(sid, plans, stats, result):
                 source, rows, result.reverted, session.get("protected_terms", []))
             by_id = {row.sentence_id: row for row in rows}
             for s in p["sentences"]:
-                s.pop("regenerate", None)
+                if s.pop("regenerate", None) or s.get("rewrite_scope") == "pending":
+                    s["rewrite_scope"] = state
                 row = by_id.get(s["id"])
                 if not row:
                     continue
                 checked = reviewed and row.sentence_id in result.checked
-                # Veto-only review can only subtract from a local edit list.
+                # Review can only subtract from the list of automatically published edits.
                 # Context editing has its own validated decision for each sentence.
                 changes = [e for key, e in row.edits.items() if not checked or key not in result.reverted]
                 origin = "local"
@@ -192,13 +247,25 @@ def _commit(sid, plans, stats, result):
                         stats[origin + "_changed"] += 1
                 if checked or rejected:
                     stats["reviewed"] += int(checked)
-                    reverted = [{"id": key, "start": e.start, "before": e.before, "after": e.after}
+                    stats["ignored_vetoes"] += result.ignored.get(row.sentence_id, 0)
+                    reverted = [{"id": key, "start": e.start, "before": e.before, "after": e.after,
+                                 **{k: result.reverted[key][k] for k in ("kind", "reason", "evidence")}}
                                 for key, e in row.edits.items() if key in result.reverted]
                     note = result.notes.get(row.sentence_id)
                     if reverted or note:
                         s["review"] = {"text": s["current_text"], "reverted": reverted, "note": note}
                         stats["reverted"] += len(reverted)
                         stats["notes"] += int(bool(note))
+            if reviewed and not context:
+                # Every retained edit in this paragraph must already be in place.
+                for s in p["sentences"]:
+                    if not s.get("review", {}).get("reverted"):
+                        continue
+                    candidate = _alternative(p, s, by_id[s["id"]], result.reverted,
+                                             session.get("protected_terms", []))
+                    if candidate:
+                        s["review"]["alternative"] = candidate
+                        stats["alternatives"] += 1
         sentences = [s for p in session["paragraphs"] for s in p["sentences"]]
         session.update(status="completed", current_stage="completed", progress=100.0,
                        current_position=session["total_to_process"], completed_at=now,
@@ -243,8 +310,11 @@ async def process(session):
     if session.get("locked"):
         fail(sid)
         return
-    stats = {"reviewed": 0, "reverted": 0, "notes": 0, **session["rewrite_summary"]}
-    plans = await asyncio.to_thread(_local_plan, session["paragraphs"], session.get("protected_terms", []))
+    stats = {"reviewed": 0, "reverted": 0, "notes": 0, "ignored_vetoes": 0,
+             "alternatives": 0, **session["rewrite_summary"]}
+    notes_only = bool(session.get("notes_only"))
+    plans = await asyncio.to_thread(_local_plan, session["paragraphs"], session.get("protected_terms", []),
+                                    notes_only=notes_only)
     result = None
     if session.get("ai_review") is True or session.get("ai_rewrite") is True:
         last_save = 0
@@ -258,7 +328,7 @@ async def process(session):
             return await asyncio.to_thread(_progress, sid, position, publish)
 
         if session.get("ai_review") is True:
-            result = await review(plans, still_processing)
+            result = await review(plans, still_processing, notes_only=notes_only)
         else:
             result = await rewrite(plans, session.get("protected_terms", []), still_processing)
         if result is None:

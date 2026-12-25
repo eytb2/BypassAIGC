@@ -148,6 +148,29 @@ class RevisionTests(unittest.TestCase):
         self.assertEqual(new, "经过四轮讨论，从而形成可复用的VR辅助实验教学持续改进方法。")
         self.assertEqual(revise(old, protected=["VR赋能实验教学"])[0], old)
 
+    def test_observation_reports_preserve_units_direction_quotes_and_terms(self):
+        examples = {
+            "问卷结果显示，满意占比提升至81.5%，总时长提升至32分钟。":
+                "从问卷结果可以看出，满意占比提高到81.5%，总时长增至32分钟。",
+            "样本数据均作脱敏处理，采用同口径数据检验成效。":
+                "样本数据均经过脱敏处理，采用统计口径相同的数据检验成效。",
+            "记录实验组成员的参与度情况。": "记录实验组成员的参与度。",
+            "教师仅回应“占比提升至20%”，学生继续讨论。": "教师仅回应了“占比提升至20%”，学生继续讨论。",
+            "修改后课堂数据（图9）显示，两组学生被提问次数占比分别为40%、60%。":
+                "调整后，课堂数据（图9）显示，两组学生被提问的次数分别占40%、60%。",
+            "课堂评价需兼顾“过程”与“结果”。": "课堂评价要同时考虑“过程”与“结果”。",
+            "教师能针对性指导，学生有机会补充。": "教师能有针对性地指导，学生有机会补充。",
+            "这是进行逻辑分析的核心能力，小学阶段应予关注。": "这是进行逻辑分析的核心能力，小学阶段应予关注。",
+        }
+        for source, expected in examples.items():
+            with self.subTest(source=source):
+                result, _ = revise(source)
+                self.assertEqual(result, expected)
+                self.assertEqual(revise(result)[1], [])
+                self.assertEqual(signature(source, ()), signature(result, ()))
+        source = "记录实验组成员的参与度情况。"
+        self.assertEqual(revise(source, protected=["参与度情况"])[0], source)
+
     def test_analysis_verb_must_not_split_another_word(self):
         examples = {
             "针对该问题进行了分析。": "分析了该问题。",

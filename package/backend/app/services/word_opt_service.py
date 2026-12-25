@@ -312,6 +312,7 @@ def parse_docx_to_session(
     protected_terms: Optional[List[str]] = None,
     ai_review: bool = False,
     ai_rewrite: bool = False,
+    notes_only: bool = False,
 ) -> Dict[str, Any]:
     """读取 docx 并构建文档的结构化 AST / Session 数据"""
     session_id = str(uuid.uuid4())
@@ -405,7 +406,8 @@ def parse_docx_to_session(
     }
 
     if processing_mode == revision.MODE:
-        session_data.update(protected_terms=protected_terms or [], ai_review=ai_review, ai_rewrite=ai_rewrite)
+        session_data.update(protected_terms=protected_terms or [], ai_review=ai_review,
+                            ai_rewrite=ai_rewrite, notes_only=notes_only)
         revision.prepare(session_data)
     if persist:
         save_session(session_data)
@@ -461,6 +463,7 @@ def get_session(session_id: str) -> Optional[Dict[str, Any]]:
                 data = json.load(f)
                 if isinstance(data, dict):
                     data.pop("card_key", None)
+                    revision.describe_legacy_scope(data)
                 return data
         except Exception as e:
             last_err = e

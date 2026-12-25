@@ -178,7 +178,7 @@ class DirectRevision(unittest.TestCase):
         self.api.post(self.path+"/restore", self.key, dict(req, expect_revision=2), expect=423)
         self.ai.assert_not_called()
 
-    def test_optional_review_can_only_veto_or_comment(self):
+    def test_unexplained_legacy_veto_keeps_draft_and_valid_comment(self):
         self.ai.return_value = json.dumps({"revert": [2], "notes": [
             {"sentence_id": "p1_s1", "note": "请确认统计口径。"},
         ]})
@@ -197,11 +197,12 @@ class DirectRevision(unittest.TestCase):
         self.assertEqual([e["id"] for e in rows[1]["edits"]], [1, 2])
         self.assertEqual(rows[1]["draft"], "经过三轮讨论，正确率从20%提高到60%。")
         self.assertNotIn("draft", rows[2])
-        self.assertEqual(lines(result)[1], text.replace("历经", "经过"))
+        self.assertEqual(lines(result)[1], text.replace("历经", "经过").replace("升至", "提高到"))
         stats = result["rewrite_summary"]
-        self.assertEqual((stats["edits"], stats["reverted"], stats["notes"], stats["reviewed"]), (1, 1, 1, 3))
+        self.assertEqual((stats["edits"], stats["reverted"], stats["notes"], stats["reviewed"]), (2, 0, 1, 3))
+        self.assertEqual(stats["ignored_vetoes"], 1)
         first, second = result["paragraphs"][1]["sentences"]
-        self.assertEqual(first["review"]["reverted"][0]["before"], "升至")
+        self.assertNotIn("review", first)
         self.assertEqual(second["review"]["note"], "请确认统计口径。")
         self.assertNotIn("rewrite", second)
         self.assertEqual(len(read_history(self.sid)), 1)
@@ -367,6 +368,10 @@ class DirectRevision(unittest.TestCase):
         self.assertEqual(child["status"], "completed")
         self.assertEqual(child["rewrite_summary"]["changed"], 1)
         self.assertEqual(child["total_to_process"], 1)
+        self.assertEqual(child["scope_recorded"], "partial")
+        marked = [s for s in child["paragraphs"][1]["sentences"] if s.get("rewrite_scope")]
+        self.assertEqual([(s["id"], s["rewrite_scope"]) for s in marked], [("p1_s1", "checked")])
+        self.assertEqual(marked[0]["scope_before"], parent["paragraphs"][1]["sentences"][1]["current_text"])
         self.assertEqual([s["current_text"][:2] for s in child["paragraphs"][1]["sentences"]],
                          ["历经", "经过", "历经"])
         self.assertEqual(word.get_session(self.sid), parent)
@@ -397,7 +402,11 @@ class DirectRevision(unittest.TestCase):
         p = document.add_paragraph()
         p.add_run("📝历").bold = True
         p.add_run("经三轮测试。核对数据。核对数据。").italic = True
-        self.ai.return_value = json.dumps({"revert": [1], "notes": [
+        self.enterContext(patch("app.services.paragraph_revision.RULES",
+                                (("模拟重复词", r"(?P<edit>历经)", "经过经过"),)))
+        self.ai.return_value = json.dumps({"revert": [
+            {"id": 1, "kind": "grammar", "evidence": "经过经过三轮测试",
+             "reason": "“经过经过”连续重复了动词。"}], "notes": [
             {"sentence_id": "p1_s1", "note": "请核实第一组。"},
             {"sentence_id": "p1_s2", "note": "请核实第二组。"}
         ]})
@@ -431,6 +440,107 @@ class DirectRevision(unittest.TestCase):
                 self.assertEqual([c.text for c in doc.comments][-2:], ["请核实第一组。", "请核实第二组。"])
         self.ai.assert_awaited_once()
 
+    def test_review_alternative_is_a_proposal_until_explicit_save(self):
+        doc = docx.Document()
+        p = doc.add_paragraph()
+        p.add_run("📚先行登记，随后").italic = True
+        p.add_run("分析").bold = True
+        p.add_run("样本数据。").underline = True
+        self.enterContext(patch("app.services.paragraph_revision.RULES", (
+            ("步骤", r"(?P<edit>先行)", "首先进行"),
+            ("模拟错误", r"(?P<edit>分析)", "删除"))))
+        self.ai.return_value = json.dumps({"revert": [
+            {"id": 2, "kind": "meaning", "evidence": "随后删除样本数据",
+             "reason": "删除改变了分析样本这一操作。", "alternative": "研究"}], "notes": []})
+        self.upload(content=buffer(doc), ai_review="1")
+        result = self.confirm()
+        before = "📚首先进行登记，随后分析样本数据。"
+        after = before.replace("分析", "研究")
+        self.assertEqual(lines(result), [before])
+        review = result["paragraphs"][0]["sentences"][0]["review"]
+        self.assertEqual(review["alternative"]["text"], after)
+        self.assertEqual(result["rewrite_summary"]["alternatives"], 1)
+        self.assertEqual(len(read_history(self.sid)), 1)
+        for marked in (True, False):
+            exported = docx.Document(word.export_modified_docx(self.sid, include_review=marked))
+            self.assertEqual(exported.paragraphs[0].text, before)
+            if marked:
+                self.assertIn("待作者确认", next(iter(exported.comments)).text)
+            else:
+                self.assertEqual(len(exported.comments), 0)
+        body = {"sentence_id": "p0_s0", "selected_text": after}
+        self.api.post(self.path + "/apply", self.key, body, expect=400)
+        self.api.post(self.path + "/apply", self.key, dict(body, expect_revision=0), expect=409)
+        self.api.post(self.version + "/lock", self.key, dict(locked=True, expect_revision=1))
+        self.api.post(self.path + "/apply", self.key, dict(body, expect_revision=2), expect=423)
+        self.api.post(self.version + "/lock", self.key, dict(locked=False, expect_revision=2))
+        saved = self.api.post(self.path + "/apply", self.key, dict(body, expect_revision=3))
+        self.assertEqual(lines(saved), [after])
+        self.assertIn("review_alternative", [row["method"] for row in read_history(self.sid)])
+        out = docx.Document(word.export_modified_docx(self.sid)).paragraphs[0]
+        self.assertEqual(out.text, after)
+        self.assertTrue(next(r for r in out.runs if "研究" in r.text).bold)
+        self.assertTrue(out.runs[-1].underline)
+        self.api.get(self.path + "/export", self.key, expect=409, include_review="true")
+        self.ai.assert_awaited_once()
+
+    def test_invalid_alternative_is_dropped_without_losing_valid_veto(self):
+        self.enterContext(patch("app.services.paragraph_revision.RULES",
+                                (("模拟方向错误", r"(?P<edit>提高)", "降低"),)))
+        self.ai.return_value = json.dumps({"revert": [
+            {"id": 1, "kind": "fact", "evidence": "人数降低到十人",
+             "reason": "降低颠倒了人数的增长方向。", "alternative": "减少"}], "notes": []})
+        self.upload("人数提高到十人。", ai_review="1")
+        result = self.confirm()
+        self.assertEqual(result["rewrite_summary"]["reverted"], 1)
+        self.assertNotIn("alternative", result["paragraphs"][1]["sentences"][0]["review"])
+        self.assertEqual(result["rewrite_summary"]["alternatives"], 0)
+
+    def test_comment_only_never_sends_edits_or_modifies_any_text(self):
+        original = "历经三轮测试，正确率从20%升至60%。"
+        for options in ({"ai_review": "0"}, {"precheck": "0"}, {"ai_rewrite": "1"}, {"mode": "paper_polish"}):
+            self.upload(original, expect=400, **{"ai_review": "1", "notes_only": "1", **options})
+        self.ai.return_value = json.dumps({"revert": [], "notes": [
+            {"sentence_id": "p1_s0", "note": "请检查分母。"}]})
+        data = self.upload(original, "图2 变化", ai_review="1", notes_only="1")
+        self.assertTrue(data["notes_only"])
+        self.ai.assert_not_called()
+        result = self.confirm()
+        request = json.loads(self.ai.call_args.kwargs["messages"][1]["content"])
+        self.assertTrue(all(set(r) == {"id", "text"} for r in request["sentences"]))
+        self.assertNotIn("图2 变化", str(request))
+        self.assertEqual(lines(result), ["标题", original, "图2 变化"])
+        self.assertEqual(result["modified_count"], 0)
+        self.assertEqual(result["rewrite_summary"]["edits"], 0)
+        self.assertEqual(result["rewrite_summary"]["notes"], 1)
+        self.assertFalse(read_history(self.sid))
+        self.assertFalse(result["paragraphs"][2]["sentences"][0].get("rewrite_scope"))
+        for marked in (True, False):
+            exported = docx.Document(word.export_modified_docx(self.sid, include_review=marked))
+            self.assertEqual([p.text for p in exported.paragraphs], lines(result))
+            self.assertEqual(len(exported.comments), int(marked))
+        fork = self.api.post(self.version + "/fork", self.key, {"scope": "full"})
+        child = word.get_session(fork["session_id"])
+        self.assertFalse(child["notes_only"] or child["ai_review"])
+        self.assertNotEqual(lines(child), lines(result))
+        self.ai.assert_awaited_once()
+
+    def test_legacy_scope_excludes_figures_and_does_not_guess_selected_sentences(self):
+        self.upload("历经一次讨论。", "图3 讨论记录", "参考文献", "不处理。")
+        result = self.confirm()
+        result.pop("scope_recorded")
+        for p in result["paragraphs"]:
+            for s in p["sentences"]:
+                s.pop("rewrite_scope", None)
+        for key in ("forked_from", "imported_from"):
+            copy = dict(result, **{key: "parent"})
+            revision.describe_legacy_scope(copy)
+            self.assertNotIn("scope_recorded", copy)
+        revision.describe_legacy_scope(result)
+        self.assertEqual(result["scope_recorded"], "legacy")
+        self.assertEqual([s["id"] for p in result["paragraphs"] for s in p["sentences"]
+                          if s.get("rewrite_scope")], ["p0_s0", "p1_s0"])
+
     def test_stale_review_skipped_on_export_manual_edit_does_not_trigger_ai(self):
         self.ai.return_value = '{"revert":[],"notes":[{"sentence_id":"p1_s0","note":"检查人数。"}]}'
         self.upload("学生交了作业。", ai_review="1")
@@ -463,9 +573,13 @@ class DirectRevision(unittest.TestCase):
         self.ai.assert_not_called()
 
     def test_partial_model_failure_retains_offline_edits_for_failed_batch(self):
+        self.enterContext(patch("app.services.paragraph_revision.RULES", (
+            ("模拟正常替换", r"(?P<edit>历经)(?=两轮)", "经过"),
+            ("模拟语义错误", r"(?P<edit>历经)(?=三轮)", "取消"))))
         self.ai.side_effect = [
             '{"revert":[1],"notes":[],"body":"整段改写"}',
-            '{"revert":[2],"notes":[{"sentence_id":"p2_s0","note":"请确认。"}]}',
+            '{"revert":[{"id":2,"kind":"meaning","evidence":"取消三轮讨论",'
+            '"reason":"取消改变了已开展讨论的原意。"}],"notes":[{"sentence_id":"p2_s0","note":"请确认。"}]}',
         ]
         self.upload("历经两轮讨论。", "历经三轮讨论。", ai_review="1")
         with patch("app.services.revision_review.MAX_SENTENCES", 2), self.assertLogs(level="WARNING"):

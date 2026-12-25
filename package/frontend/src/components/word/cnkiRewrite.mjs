@@ -7,24 +7,70 @@ export const rewriteMode = {
   badge: '自动改写',
   principleTitle: '保留原件，直接生成一份改稿',
   principleSummary: '按段落检查中文表达，结合上下文修改词语和句式。改动的句子标绿，未找到合适改法的文字保留原样。',
-  mechanism: '默认只用本地规则。AI 通读复核可撤销不当替换或写批注。AI 上下文改写还可以结合前后段重写原句。两种 AI 方式均需本次主动开启。可逐处对比、还原或编辑并导出 Word。此功能不接入知网，也不预测分数。',
+  mechanism: '默认只用本地规则。AI 通读复核会核对替换依据，也可只给原稿加批注。AI 上下文改写可以结合前后段重写原句。两种 AI 方式均需本次主动开启。修改覆盖仅统计文字变化，不接入知网或预测分数。',
   tags: ['按段落处理', '保留原件', '修改对比'],
 };
 
 export const rewriteMethods = [
   { id: 'local', name: '本地规则', description: '仅在本服务内处理，无需调用模型。' },
-  { id: 'review', name: 'AI 通读复核', description: 'AI 只能撤销已有替换或添加批注，保留原稿和本地规则的措辞。' },
+  { id: 'review', name: 'AI 通读复核', description: '只撤销有具体依据的语病、事实或语义问题，保留单纯措辞差异。替代表达由你确认，黄色批注不改正文。' },
   { id: 'context', name: 'AI 上下文改写', description: 'AI 结合前后段改写正文，也会读到本地规则未改的句子。数字、引文、句界或保护词校验失败时保留整段原文。' },
 ];
 
 export function matchesRewriteMethod(method, data) {
-  return rewriteMethods.some(item => item.id === method) && data?.processing_mode === CNKI_REWRITE &&
-    (data.ai_review === true) === (method === 'review') &&
+  const notesOnly = method === 'notes';
+  return (notesOnly || rewriteMethods.some(item => item.id === method)) && data?.processing_mode === CNKI_REWRITE &&
+    (data.notes_only === true) === notesOnly &&
+    (data.ai_review === true) === (method === 'review' || notesOnly) &&
     (data.ai_rewrite === true) === (method === 'context');
+}
+
+// Compare the saved text to the input of this pass. A fork may have inherited
+// already accepted changes. Author edits and restores update the view immediately.
+export function rewriteCoverage(session) {
+  if (!session?.scope_recorded || session.processing_mode !== CNKI_REWRITE) return null;
+  const whole = [], partial = [], skipped = [];
+  let total = 0, changed = 0;
+  for (const p of session.paragraphs || []) {
+    const included = p.sentences.filter(s => s.rewrite_scope);
+    if (!included.length) continue;
+    const untouched = [];
+    for (const s of included) {
+      const entry = { paragraph: p.index + 1, sentence: s };
+      if (!['checked', 'legacy'].includes(s.rewrite_scope)) {
+        skipped.push(entry);
+        continue;
+      }
+      total++;
+      if (s.current_text !== (s.scope_before ?? s.original_text)) changed++;
+      else untouched.push(entry);
+    }
+    if (!untouched.length) continue;
+    if (untouched.length === included.length && session.scope_recorded !== 'partial') {
+      whole.push({ ...untouched[0], count: untouched.length, entries: untouched });
+    } else {
+      partial.push(...untouched);
+    }
+  }
+  return { total, changed, whole, partial, skipped };
 }
 
 export function hasReview(session) {
   return session?.processing_mode === CNKI_REWRITE && Boolean(session.ai_review || session.ai_rewrite);
+}
+
+export function coverageMarkdown(session) {
+  if (session?.notes_only) return '';
+  const data = rewriteCoverage(session);
+  if (!data) return '';
+  const scope = session.scope_recorded === 'partial' ? '本次选定范围' : '全文修改覆盖';
+  const lines = ['## ' + scope, '', '对照本次输入，当前已改 ' + data.changed + ' / ' + data.total +
+    ' 个句段（含标题）。修改数量无法预测检测分数。'];
+  if (session.scope_recorded === 'legacy') lines.push('按旧版原文重建范围，未记录逐句检查状态。');
+  for (const [label, rows] of [['整段未改', data.whole], ['部分句段未改', data.partial], ['跳过', data.skipped]]) {
+    if (rows.length) lines.push('', '- ' + label + '涉及第 ' + [...new Set(rows.map(r => r.paragraph))].join('、') + ' 段。');
+  }
+  return lines.join('\n') + '\n\n';
 }
 
 export const rewriteScope = {
@@ -66,14 +112,15 @@ export function reviewEntries(session) {
 export function reviewMarkdown(session) {
   const entries = reviewEntries(session);
   if (!entries.length) return '';
-  const lines = [session.ai_rewrite ? '## AI 上下文改写批注' : '## AI 通读复核记录', ''];
+  const lines = [session.ai_rewrite ? '## AI 上下文改写批注' : session.notes_only ? '## 仅加批注' : '## AI 通读复核记录', ''];
   for (const { sentence, paragraph, stale } of entries) {
-    const { note, reverted, text } = sentence.review;
+    const { note, reverted, text, alternative } = sentence.review;
     lines.push('### 第 ' + paragraph + ' 段' + (stale ? '（正文已变动，记录对应旧稿）' : ''), '');
     // Indented code blocks keep model notes and source text inert in Markdown.
     const add = value => lines.push(...value.split(/\r\n?|\n/).map(line => '    ' + line));
     add('复核时的文字　' + text);
-    for (const e of reverted || []) add('已撤销替换　' + e.before + ' → ' + e.after);
+    for (const e of reverted || []) add('已撤销替换　' + e.before + ' → ' + e.after + (e.reason ? '　' + e.reason : ''));
+    if (alternative) add('复核提出的替代表达　' + alternative.text);
     if (note) add('批注　' + note);
     lines.push('');
   }

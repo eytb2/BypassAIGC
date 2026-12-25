@@ -156,7 +156,26 @@ def set_sentence_text(session_id: str, sentence_id: str, new_text: str, method: 
                 raise ValueError("知网降重没有编号方案，请直接编辑文字")
             if not to_original and not (new_text or "").strip():
                 raise ValueError("修改后的文字不能为空")
-        sentence.pop("fragment_edits", None)
+        review = sentence.get("review") or {}
+        alternative = review.get("alternative")
+        # A proposed phrase reaches this path only once the user saves the editor.
+        # An edited proposal is an ordinary manual edit, with no claimed model offsets.
+        adopting = (auto and method == "manual" and not to_original and alternative
+                    and before == review.get("text") and new_text == alternative["text"])
+        if adopting:
+            if expect_revision is None:
+                raise ValueError("请刷新版本后再确认替代表达")
+            from app.services.revision_guard import validate_paragraph
+            from app.services.revision_review import SentencePlan
+            paragraph = next(p for p in session["paragraphs"] if sentence in p["sentences"])
+            validate_paragraph(paragraph, [SentencePlan(sentence_id, before, {})],
+                               {sentence_id: new_text}, session.get("protected_terms", []))
+            if before == sentence["original_text"]:
+                sentence["fragment_edits"] = []
+            if "fragment_edits" in sentence:
+                sentence["fragment_edits"].extend(alternative["steps"])
+        else:
+            sentence.pop("fragment_edits", None)
         if not to_original and not (auto and new_text == sentence["original_text"]):
             mark_manual_target(session, sentence)
             sentence["current_text"] = new_text
@@ -183,6 +202,7 @@ def set_sentence_text(session_id: str, sentence_id: str, new_text: str, method: 
         details = dict(extra or {})
         if suggestion_id is not None:
             details["suggestion_id"] = suggestion_id
-        record_history(session_id, sentence_id, before, sentence["current_text"], method, details)
+        record_history(session_id, sentence_id, before, sentence["current_text"],
+                       "review_alternative" if adopting else method, details)
 
     return edit_session(session_id, mutate, expect_revision=expect_revision)

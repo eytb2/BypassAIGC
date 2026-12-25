@@ -11,8 +11,11 @@ def _comments(sentences):
         text = sentence["current_text"]
         review = sentence.get("review")
         if review and text and review["text"] == text:
-            lines = [f'已撤销本地替换“{e["before"]} → {e["after"]}”，保留原词。'
-                     for e in review["reverted"]]
+            lines = []
+            for e in review["reverted"]:
+                lines.append(f'已撤销本地替换“{e["before"]} → {e["after"]}”，保留原词。' + e.get("reason", ""))
+            if review.get("alternative"):
+                lines.append("替代表达（待作者确认，未写入正文）　" + review["alternative"]["text"])
             if review["note"]:
                 lines.append(review["note"])
             if lines:

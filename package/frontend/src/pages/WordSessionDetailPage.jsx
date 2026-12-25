@@ -14,7 +14,7 @@ import FragmentPanel, { SelectionMenu } from '../components/word/FragmentPanel';
 import { alignWordWhitespace, bodyParagraphs, readSelection } from '../components/word/wordSelection';
 import VersionToolbar from '../components/word/VersionToolbar';
 import RewriteComparison from '../components/word/RewriteComparison';
-import { CNKI_REWRITE, hasReview as includesReview, reviewEntries, reviewMarkdown, rewriteMode } from '../components/word/cnkiRewrite.mjs';
+import { CNKI_REWRITE, coverageMarkdown, hasReview as includesReview, reviewEntries, reviewMarkdown, rewriteMode } from '../components/word/cnkiRewrite.mjs';
 
 const MODE_NAMES = {
   [CNKI_REWRITE]: rewriteMode.title,
@@ -219,6 +219,7 @@ const WordSessionDetailPageContent = () => {
   // 基础状态
   const [session, setSession] = useState(null);
   const isRewrite = session?.processing_mode === CNKI_REWRITE;
+  const notesOnly = isRewrite && session.notes_only;
   const rewriteWaiting = isRewrite && session.status === 'processing';
   const reviewing = rewriteWaiting && session.current_stage === 'reviewing';
   const rewritingContext = rewriteWaiting && session.current_stage === 'context_rewriting';
@@ -580,6 +581,10 @@ const WordSessionDetailPageContent = () => {
     if (selecting || (fragment && fragment.revision !== (session?.revision || 0))) closeFragment();
   }, [selecting, session?.revision, fragment, closeFragment]);
 
+  // Show one temporary locator when the author selects an unchanged sentence.
+  // It must not turn every untouched sentence into a permanent mark.
+  const coverageFocus = isRewrite && sentence && !sentence.needs_mod && !sentence.review
+    ? sentence.id : null;
   // 5. 在标准 Word DOM 上高效标注红句与绿句（O(N) 优化，按段落索引精准对位）
   const highlightSentencesInDocxDOM = useCallback((targetSession = null) => {
     const currentSession = targetSession || sessionRef.current || session;
@@ -615,13 +620,14 @@ const WordSessionDetailPageContent = () => {
         const el = rendered.get(sentence.id) || target;
         const manual = sentence.manual_target || pendingIds.has(sentence.id) || activePart?.sentence_id === sentence.id;
         const hasReview = includesReview(currentSession) && sentence.review;
-        if (el && (sentence.needs_mod || manual || hasReview) && key) {
+        const located = coverageFocus === sentence.id;
+        if (el && (sentence.needs_mod || manual || hasReview || located) && key) {
           const searchText = el.textContent.startsWith(text, offset) ? text : key;
           wrapRangeInElement(el, searchText, sentence, select, justAppliedIdRef.current === sentence.id, offset);
           if (currentSession.processing_mode === CNKI_REWRITE) {
             const mark = el.querySelector('mark[data-sentence-id="' + sentence.id + '"]');
             if (mark) {
-              mark.title = sentence.is_applied ? '查看修改对比' : '已还原，查看修改历史';
+              mark.title = sentence.is_applied ? '查看修改对比' : located ? '原文定位' : '已还原，查看修改历史';
               if (hasReview) {
                 mark.title = sentence.review.text === sentence.current_text ? '查看 AI 复核记录' : '查看旧稿复核记录';
                 mark.classList.add('docx-aigc-reviewed');
@@ -663,7 +669,7 @@ const WordSessionDetailPageContent = () => {
         activeEl.classList.add('docx-aigc-active');
       }
     }
-  }, [session, activePart, pendingIds, closeFragment]);
+  }, [session, activePart, pendingIds, closeFragment, coverageFocus]);
 
   // 同步当前活动句的视觉锚点样式（高亮+光圈+平滑滚动）
   const updateActiveVisualAnchor = useCallback((activeId) => {
@@ -968,11 +974,12 @@ const WordSessionDetailPageContent = () => {
     const url = wordOptAPI.exportDocxUrl(sessionId, includeReview);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `${includeReview ? '[复核批注]' : '[已降重]'}_${session?.filename || 'document.docx'}`;
+    const prefix = includeReview ? '[复核批注]' : notesOnly ? '[校对稿]' : '[已降重]';
+    link.download = `${prefix}_${session?.filename || 'document.docx'}`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    toast.success('正在下载已修改的 Word 文档...');
+    toast.success(includeReview ? '正在下载带批注的 Word 文档…' : '正在下载 Word 文档…');
   };
 
   // 13. 导出修改对照清单 (.md)
@@ -1029,7 +1036,7 @@ const WordSessionDetailPageContent = () => {
       }
     });
 
-    if (isRewrite) content += reviewMarkdown(session);
+    if (isRewrite) content += coverageMarkdown(session) + reviewMarkdown(session);
     const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -1095,12 +1102,12 @@ const WordSessionDetailPageContent = () => {
           {session.status === 'failed' ? null : session.status === 'processing' ? (
             <div className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 text-[12px] font-semibold border border-amber-200 flex-shrink-0">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              <span>{rewritingContext ? 'AI 上下文改写中' : reviewing ? 'AI 通读复核中' : isRewrite ? '正在改写' : '全量检索中'} {Number(session.progress || 0).toFixed(0)}%</span>
+              <span>{notesOnly ? '正在校对' : rewritingContext ? 'AI 上下文改写中' : reviewing ? 'AI 通读复核中' : isRewrite ? '正在改写' : '全量检索中'} {Number(session.progress || 0).toFixed(0)}%</span>
             </div>
           ) : (
             <div className="hidden md:flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 text-[12px] font-semibold border border-emerald-200 flex-shrink-0">
               <CheckCircle className="w-3.5 h-3.5" />
-              <span>{isRewrite ? '改稿已保存' : '检索已就绪'}</span>
+              <span>{notesOnly ? '校对稿已保存' : isRewrite ? '改稿已保存' : '检索已就绪'}</span>
             </div>
           )}
 
@@ -1214,14 +1221,14 @@ const WordSessionDetailPageContent = () => {
           <div className="flex items-center gap-2">
             <Loader2 className="w-4 h-4 animate-spin text-white flex-shrink-0" />
             <span className="font-medium">
-              {rewritingContext ? 'AI 正在结合上下文改写，系统会逐段核对数字、引文和术语…' : reviewing ? 'AI 正在复核本地替换并标注疑点…' : isRewrite ? '正在逐段生成改稿和修改对比…' : '后台正在对全篇 Word 文档进行全量 AIGC 特征检索与优化建议预生成...'}
+              {notesOnly ? 'AI 正在通读原文并标注疑点…' : rewritingContext ? 'AI 正在结合上下文改写，系统会逐段核对数字、引文和术语…' : reviewing ? 'AI 正在复核本地替换并标注疑点…' : isRewrite ? '正在逐段生成改稿和修改对比…' : '后台正在对全篇 Word 文档进行全量 AIGC 特征检索与优化建议预生成...'}
             </span>
             <span className="bg-blue-700/80 px-2 py-0.5 rounded text-[12px] font-mono">
               {Number(session.progress || 0).toFixed(1)}% (已完成 {session.current_position || 0} / {session.total_to_process || session.need_mod_count || 1} 处)
             </span>
           </div>
           <span className="text-blue-100 text-[12px] hidden md:inline">
-            {isRewrite ? '生成后自动保存改稿，可以逐句还原' : '待优化句段已标红，已采纳句段已标绿，按 J/K 可快速翻阅，按 1/2/3 挑选方案'}
+            {notesOnly ? '校对只添加批注，正文保持原样' : isRewrite ? '生成后自动保存改稿，可以逐句还原' : '待优化句段已标红，已采纳句段已标绿，按 J/K 可快速翻阅，按 1/2/3 挑选方案'}
           </span>
         </div>
       )}
@@ -1284,7 +1291,7 @@ const WordSessionDetailPageContent = () => {
             {(isDocxRendering || rewriteWaiting) && (
               <div className="flex flex-col items-center justify-center py-20 text-gray-500">
                 <Loader2 className="w-8 h-8 animate-spin text-ios-blue mb-2" />
-                <p className="text-sm">{rewriteWaiting ? '改写完成后将在这里显示 Word 改稿…' : '正在加载高保真 Word 版式与内嵌图片...'}</p>
+                <p className="text-sm">{rewriteWaiting ? (notesOnly ? '校对完成后将在这里显示原文与批注…' : '改写完成后将在这里显示 Word 改稿…') : '正在加载高保真 Word 版式与内嵌图片...'}</p>
               </div>
             )}
             
@@ -1370,8 +1377,8 @@ const WordSessionDetailPageContent = () => {
             {allModSentences.length > 0 && (
               <div className="flex items-center gap-2 text-[12px] text-gray-500">
                 <span>
-                  {isRewrite && sentence?.review && currentModIndex < 0
-                    ? '仅复核' : `${currentModIndex >= 0 ? currentModIndex + 1 : 0} / ${allModSentences.length}`}
+                  {isRewrite && sentence && currentModIndex < 0
+                    ? (sentence.review ? '仅复核' : '原文定位') : `${currentModIndex >= 0 ? currentModIndex + 1 : 0} / ${allModSentences.length}`}
                 </span>
                 <div className="flex items-center bg-gray-200/70 rounded-md p-0.5">
                   <button
