@@ -109,6 +109,61 @@ export function reviewEntries(session) {
     .map(sentence => ({ sentence, paragraph: p.index + 1, stale: sentence.review.text !== sentence.current_text })));
 }
 
+// Keep the two reading orders independent. A restored sentence can still have
+// needs_mod set, and a note can be attached to text that was never changed.
+export function rewriteIndex(session) {
+  const reviews = reviewEntries(session);
+  const changes = (session.paragraphs || []).flatMap(p => (p.sentences || [])
+    .filter(s => typeof s.current_text === 'string' && s.current_text !== s.original_text)
+    .map(sentence => ({ sentence, paragraph: p.index + 1 })));
+  const live = reviews.filter(entry => !entry.stale);
+  const first = live[0] || changes[0] || reviews[0];
+  return { reviews, changes, live, first };
+}
+
+export function rewriteNavigation(index, id, preferred = 'auto') {
+  const review = index.reviews.findIndex(entry => entry.sentence.id === id);
+  const change = index.changes.findIndex(entry => entry.sentence.id === id);
+  let view = preferred;
+  if (view === 'list' && review < 0) view = 'overview';
+  if (view !== 'overview' && view !== 'list') {
+    if (preferred === 'changes' && change >= 0) view = 'changes';
+    else if (review >= 0) view = 'reviews';
+    else if (change >= 0) view = 'changes';
+    else view = id ? 'source' : 'overview';
+  }
+  const items = index[view] || [];
+  const position = view === 'reviews' ? review : view === 'changes' ? change : -1;
+  return {
+    view, position, total: items.length,
+    previous: items[position - 1]?.sentence.id,
+    next: items[position + 1]?.sentence.id,
+    // Stay on the same sentence when it belongs to both tabs.
+    reviewId: (index.reviews[review] || index.live[0] || index.reviews[0])?.sentence.id,
+    changeId: (index.changes[change] || index.changes[0])?.sentence.id,
+  };
+}
+
+// A model can cite an internal zero-based paragraph as （p7）. Interpret it
+// only when the following quote occurs in that paragraph. Keep page numbers,
+// uncertain references and the stored note untouched.
+export function reviewNoteParts(note, paragraphs) {
+  const parts = [];
+  let start = 0;
+  for (const match of note.matchAll(/[（(]p(\d+)[）)]/g)) {
+    const end = match.index + match[0].length;
+    const quote = note.slice(end).match(/^[^“"\n]{0,10}[“"]([^”"\n]{2,100})[”"]/u)?.[1];
+    if (!quote) continue;
+    const target = paragraphs.find(p => p.index === Number(match[1]));
+    const source = target?.sentences?.find(s => s.id?.startsWith('p' + match[1] + '_') && s.current_text?.includes(quote));
+    if (!source) continue;
+    parts.push(note.slice(start, match.index), { paragraph: target.index + 1, text: source.current_text });
+    start = end;
+  }
+  parts.push(note.slice(start));
+  return parts;
+}
+
 export function reviewMarkdown(session) {
   const entries = reviewEntries(session);
   if (!entries.length) return '';

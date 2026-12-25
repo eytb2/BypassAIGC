@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { coverageMarkdown, hasReview, matchesRewriteMethod, rewriteCoverage, rewriteMethods, rewriteChunks, CNKI_REWRITE, reviewEntries, reviewMarkdown, rewriteMode } from '../src/components/word/cnkiRewrite.mjs';
+import {
+  CNKI_REWRITE, coverageMarkdown, hasReview, matchesRewriteMethod, reviewEntries, reviewMarkdown, reviewNoteParts,
+  rewriteChunks, rewriteCoverage, rewriteIndex, rewriteMethods, rewriteMode, rewriteNavigation,
+} from '../src/components/word/cnkiRewrite.mjs';
 
 const rewrite = {
   before: '📚历经三轮测试。历经四轮讨论。',
@@ -148,4 +151,67 @@ test('context decisions keep review anchors and delete-only edits in the compari
   const parts = rewriteChunks(sentence);
   assert.equal(parts.map(p => p.before).join(''), change.before);
   assert.equal(parts.map(p => p.after).join(''), change.after);
+});
+
+test('review navigation includes untouched notes and stays independent from changes on the same sentence', () => {
+  const changed = { id: 'a', original_text: '旧。', current_text: '新。' };
+  const both = { ...changed, id: 'b', review: { note: '请核实年份。', text: '新。' } };
+  const noteOnly = { id: 'c', original_text: '甲。', current_text: '甲。', review: { note: '请核实地点。', text: '甲。' } };
+  const index = rewriteIndex({ processing_mode: CNKI_REWRITE, ai_review: true,
+    paragraphs: [{ index: 0, sentences: [changed, both] }, { index: 3, sentences: [noteOnly] }] });
+  assert.equal(index.first.sentence, both);
+  assert.deepEqual(index.reviews.map(row => row.sentence.id), ['b', 'c']);
+  assert.deepEqual(index.changes.map(row => row.sentence.id), ['a', 'b']);
+  const note = rewriteNavigation(index, 'b');
+  const comparison = rewriteNavigation(index, 'b', 'changes');
+  assert.deepEqual([note.view, note.position, note.previous, note.next, note.changeId], ['reviews', 0, undefined, 'c', 'b']);
+  assert.deepEqual([comparison.view, comparison.position, comparison.previous, comparison.next, comparison.reviewId],
+    ['changes', 1, 'a', undefined, 'b']);
+  assert.equal(rewriteNavigation(index, 'c').previous, 'b');
+  assert.equal(rewriteNavigation(index, 'a').view, 'changes');
+  for (const view of ['overview', 'list']) {
+    const nav = rewriteNavigation(index, 'b', view);
+    assert.deepEqual([nav.total, nav.previous, nav.next], [0, undefined, undefined]);
+  }
+});
+
+test('restoring text removes the change and leaves its old note available for viewing only', () => {
+  const restored = { id: 'a', original_text: '一月。', current_text: '一月。', needs_mod: true,
+    review: { text: '二月。', note: '请核对月份。', alternative: { text: '三月。' } } };
+  const fresh = { id: 'b', original_text: '周一。', current_text: '周一。', review: { text: '周一。', note: '请核对日期。' } };
+  const data = { processing_mode: CNKI_REWRITE, ai_review: true, paragraphs: [{ index: 0, sentences: [restored, fresh] }] };
+  const index = rewriteIndex(data);
+  assert.equal(index.changes.length, 0);
+  assert.equal(index.reviews.length, 2);
+  assert.equal(index.reviews[0].stale, true);
+  assert.deepEqual(index.live.map(r => r.sentence.id), ['b']);
+  assert.equal(index.first.sentence.id, 'b');
+  assert.equal(rewriteNavigation(index, 'a', 'changes').view, 'reviews');
+  assert.equal(rewriteNavigation(index, 'a').changeId, undefined);
+  assert.equal(rewriteNavigation(index, 'b').previous, 'a');
+  assert.equal(rewriteIndex({ ...data, ai_review: false }).first, undefined);
+});
+
+test('empty results default to overview and an unchanged source never gets a made-up counter', () => {
+  const index = rewriteIndex({ processing_mode: CNKI_REWRITE, paragraphs: [
+    { index: 0, sentences: [{ id: 'a', original_text: '一月。', current_text: '一月。', needs_mod: true }] },
+  ] });
+  assert.equal(index.first, undefined);
+  assert.equal(rewriteNavigation(index, null).view, 'overview');
+  assert.equal(rewriteNavigation(index, null, 'list').view, 'overview');
+  const source = rewriteNavigation(index, 'a');
+  assert.deepEqual([source.view, source.total, source.previous, source.next], ['source', 0, undefined, undefined]);
+});
+
+test('internal paragraph references require a matching id and quotation, and never alter the note', () => {
+  const paragraphs = [{ index: 4, sentences: [{ id: 'p4_s0', current_text: '会议安排在周四。' }] },
+    { index: 9, sentences: [{ id: 'p9_s1', current_text: '表格写着周五。' }] }];
+  const note = '前文（p4）为“周四”，后文(p9)写作“周五”。';
+  const parts = reviewNoteParts(note, paragraphs);
+  assert.deepEqual(parts, ['前文', { paragraph: 5, text: '会议安排在周四。' }, '为“周四”，后文',
+    { paragraph: 10, text: '表格写着周五。' }, '写作“周五”。']);
+  for (const literal of ['详见（p4）。', '（p4）说“周五”', '（p8）为“周四”', '参考 p4_s0']) {
+    assert.deepEqual(reviewNoteParts(literal, paragraphs), [literal]);
+  }
+  assert.deepEqual(reviewNoteParts(note, [{ index: 4, sentences: [{ id: 'p8_s0', current_text: '周四' }] }]), [note]);
 });
